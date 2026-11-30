@@ -1,4 +1,7 @@
+const { requireOperations } = require('../src/auth');
 module.exports = async function (context, req) {
+    const actor = requireOperations(context, req);
+    if (!actor) return;
     const endpoint = process.env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT;
     const key = process.env.AZURE_DOCUMENT_INTELLIGENCE_KEY;
 
@@ -1153,6 +1156,42 @@ module.exports = async function (context, req) {
 
 
 
+        // Prefer standalone handwritten measurements over product descriptions.
+        // Measurements without a unit are centimetres by warehouse convention.
+        {
+            const lines = String(rawText || '').split(/\r?\n/);
+            const dims = new Map();
+            const weights = new Set();
+            for (const line of lines) {
+                const m = line.trim().match(/^(?:(?:dims?|dimensions|size)\s*[:=]?\s*)?(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:cm)?$/i);
+                if (m && m.slice(1,4).every(v => Number(v)>0 && Number(v)<=99999999.99)) {
+                    const values = m.slice(1,4).map(Number);
+                    dims.set(values.join('x'), values);
+                }
+                const w = line.trim().match(/^(?:(?:weight|wt)\s*[:=]?\s*)?(\d+(?:,\d{3})*(?:\.\d+)?)\s*kgs?\.?$/i);
+                if (w) weights.add(Number(w[1].replace(/,/g,'')));
+            }
+            if (dims.size === 1) {
+                const values = [...dims.values()][0];
+                ['length','width','height'].forEach((field,i) => {
+                    extracted[field] = String(values[i]);
+                    extractionSource[field] = 'standalone-dimensions-cm';
+                });
+            } else if (dims.size > 1) {
+                ['length','width','height'].forEach(field => {
+                    delete extracted[field];
+                    delete extractionSource[field];
+                });
+            }
+            if (weights.size === 1) {
+                extracted.weight = String([...weights][0]);
+                extractionSource.weight = 'standalone-weight-kg';
+            } else if (weights.size > 1) {
+                delete extracted.weight;
+                delete extractionSource.weight;
+            }
+        }
+
         // ============================================================
         // 11b. PO NUMBER BUSINESS RULE
         //
@@ -1189,7 +1228,7 @@ module.exports = async function (context, req) {
             extracted.weight =
                 extracted.weight
                     .replace(
-                        /\s*kg$/i,
+                        /\s*kgs?\.?$/i,
                         ''
                     )
                     .trim();

@@ -1,4 +1,7 @@
+const { requireOperations } = require('../src/auth');
 module.exports = async function (context, req) {
+    const actor = requireOperations(context, req);
+    if (!actor) return;
     try {
         context.log('Health endpoint called');
         context.res = {
