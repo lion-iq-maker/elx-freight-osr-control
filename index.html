@@ -776,11 +776,11 @@
 
     function clone(x) { return JSON.parse(JSON.stringify(x)); }
     let state;
-    try { state = JSON.parse(localStorage.getItem("elx_freight_perth_dyno_v1")) || clone(defaultState); }
-    catch { state = clone(defaultState); }
+    state = clone(defaultState);
+    localStorage.removeItem("elx_freight_perth_dyno_v1");
 
     const $ = id => document.getElementById(id);
-    function saveState() { localStorage.setItem("elx_freight_perth_dyno_v1", JSON.stringify(state)); }
+    function saveState() { /* Freight state stays in memory for the authenticated session. */ }
     function esc(v) { return String(v ?? "").replace(/[&<>"]/g, s => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[s])); }
     function totalQty(r) { return r.items.reduce((a,i)=>a+(Number(i.qty)||0),0); }
     function totalWeight(r) { return r.items.reduce((a,i)=>a+(Number(i.weight)||0),0); }
