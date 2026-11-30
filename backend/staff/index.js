@@ -1,132 +1,26 @@
 const { requireOperations } = require('../src/auth');
+const { provisionStaff } = require('../src/staffIdentity');
 const sql = require('mssql');
 
 module.exports = async function (context, req) {
     const actor = requireOperations(context, req);
     if (!actor) return;
+    const respond = (status, body) => { context.res = {status, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}; };
+    if (req.method !== 'GET') return respond(405,{error:'Staff access is managed through Microsoft Entra ID'});
     const connectionString = process.env.SQL_CONNECTION_STRING;
-    if (!connectionString) {
-        context.res = {
-            status: 500,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'SQL connection string missing' })
-        };
-        return;
-    }
-
+    if (!connectionString) return respond(500,{error:'Staff service unavailable'});
+    let transaction;
     try {
         const pool = await sql.connect(connectionString);
-
-        if (req.method === 'DELETE') {
-            const displayName = String((req.body || {}).displayName || '').trim();
-            if (!displayName) {
-                context.res = {
-                    status: 400,
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ error: 'displayName is required' })
-                };
-                return;
-            }
-
-            const result = await pool.request()
-                .input('displayName', sql.NVarChar(100), displayName)
-                .query(`
-                    UPDATE dbo.Staff
-                    SET is_active = 0,
-                        updated_at_utc = GETUTCDATE()
-                    WHERE display_name = @displayName;
-
-                    SELECT @@ROWCOUNT AS affected;
-                `);
-
-            context.res = {
-                status: result.recordset[0].affected ? 200 : 404,
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ success: result.recordset[0].affected > 0 })
-            };
-            return;
-        }
-
-        if (req.method === 'POST') {
-            const displayName = String((req.body || {}).displayName || '').trim();
-
-            if (!displayName) {
-                context.res = {
-                    status: 400,
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ error: 'displayName is required' })
-                };
-                return;
-            }
-
-            const result = await pool.request()
-                .input('displayName', sql.NVarChar(100), displayName)
-                .query(`
-                    IF EXISTS (
-                        SELECT 1 FROM dbo.Staff
-                        WHERE display_name = @displayName
-                    )
-                    BEGIN
-                        UPDATE dbo.Staff
-                        SET is_active = 1,
-                            updated_at_utc = GETUTCDATE()
-                        WHERE display_name = @displayName;
-
-                        SELECT id,
-                               display_name AS displayName,
-                               role,
-                               is_active AS isActive
-                        FROM dbo.Staff
-                        WHERE display_name = @displayName;
-                    END
-                    ELSE
-                    BEGIN
-                        INSERT INTO dbo.Staff (
-                            display_name,
-                            role,
-                            is_active
-                        )
-                        OUTPUT INSERTED.id,
-                               INSERTED.display_name AS displayName,
-                               INSERTED.role,
-                               INSERTED.is_active AS isActive
-                        VALUES (
-                            @displayName,
-                            'WarehouseUser',
-                            1
-                        );
-                    END
-                `);
-
-            context.res = {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ staffMember: result.recordset[0] })
-            };
-            return;
-        }
-
-        const result = await pool.request().query(`
-            SELECT id,
-                   display_name AS displayName,
-                   role,
-                   is_active AS isActive
-            FROM dbo.Staff
-            WHERE is_active = 1
-            ORDER BY display_name ASC
-        `);
-
-        context.res = {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ staff: result.recordset })
-        };
+        transaction = new sql.Transaction(pool);
+        await transaction.begin();
+        const staff = await provisionStaff(transaction, actor);
+        await transaction.commit();
+        transaction = null;
+        return respond(200,{staff:[{id:staff.id,displayName:staff.display_name,isActive:true}],currentStaff:{id:staff.id,displayName:staff.display_name}});
     } catch (error) {
-        context.log.error('Staff endpoint error:', error);
-        context.res = {
-            status: 500,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: error.message })
-        };
+        if (transaction) { try { await transaction.rollback(); } catch (_) {} }
+        context.log.error('Staff provisioning failed:',error);
+        return respond(500,{error:'Unable to provision your freight identity. Contact ELX IT.'});
     }
 };
