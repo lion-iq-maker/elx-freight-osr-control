@@ -73,7 +73,7 @@ async function handleEdit(context, req, connectionString) {
         if (!old) { await tx.rollback(); return respond(404,{error:'Receipt not found'}); }
         if (new Date(old.updated_at_utc).getTime() !== new Date(b.updatedAt).getTime()) { await tx.rollback(); return respond(409,{error:'Record changed; reopen it before editing'}); }
         const staff = await provisionStaff(tx, actor);
-        const before = (await tx.request().input('id',sql.BigInt,old.id).query('SELECT id,item_type AS type,quantity AS qty,weight_kg AS weight,length_cm AS length,width_cm AS width,height_cm AS height FROM FreightItems WHERE receipt_id=@id ORDER BY id')).recordset;
+        const before = (await tx.request().input('id',sql.BigInt,old.id).query('SELECT id,item_type AS type,quantity AS qty,weight_kg AS weight,length_cm AS length,width_cm AS width,height_cm AS height FROM FreightItems WHERE receipt_id=@id ORDER BY id')).recordset.map(item => ({ ...item, id: Number(item.id) }));
         if (b.items.some(i=>i.id !== null && !before.some(x=>x.id===i.id))) { await tx.rollback(); return respond(409,{error:'Freight lines changed; reopen the receipt'}); }
         const changes = {};
         for (const k of ['supplier','site','po','reference','connote','notes']) {
