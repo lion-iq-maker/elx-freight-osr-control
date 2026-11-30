@@ -179,7 +179,7 @@ async function handleGet(context, req, connectionString) {
                 r.received_at_utc AS receivedAt,
                 r.updated_at_utc AS updatedAt,
                 (
-                    SELECT STRING_AGG(CONCAT(item_type, ' x', quantity), ', ')
+                    SELECT STRING_AGG(CONCAT(item_type, ' x', quantity), ', ') WITHIN GROUP (ORDER BY id)
                     FROM FreightItems fi
                     WHERE fi.receipt_id = r.id
                 ) AS itemsSummary,
@@ -192,7 +192,10 @@ async function handleGet(context, req, connectionString) {
                     SELECT SUM(weight_kg)
                     FROM FreightItems fi
                     WHERE fi.receipt_id = r.id
-                ) AS totalWeight
+                ) AS totalWeight,
+                (SELECT STRING_AGG(COALESCE(CONVERT(VARCHAR(32), length_cm), '-'), ', ') WITHIN GROUP (ORDER BY id) FROM FreightItems WHERE receipt_id = r.id) AS lengthSummary,
+                (SELECT STRING_AGG(COALESCE(CONVERT(VARCHAR(32), width_cm), '-'), ', ') WITHIN GROUP (ORDER BY id) FROM FreightItems WHERE receipt_id = r.id) AS widthSummary,
+                (SELECT STRING_AGG(COALESCE(CONVERT(VARCHAR(32), height_cm), '-'), ', ') WITHIN GROUP (ORDER BY id) FROM FreightItems WHERE receipt_id = r.id) AS heightSummary
             FROM FreightReceipts r
             LEFT JOIN Locations l ON r.current_location_id = l.id
             WHERE 1=1
