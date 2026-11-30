@@ -1,5 +1,6 @@
 const { requireOperations } = require('../src/auth');
 const sql = require('mssql');
+const { provisionStaff } = require('../src/staffIdentity');
 const crypto = require('crypto');
 
 module.exports = async function (context, req) {
@@ -21,7 +22,7 @@ module.exports = async function (context, req) {
 
     // --- POST: transition (update status/location) ---
     if (req.method === 'POST' && req.params && req.params.action === 'transition') {
-        return handleTransition(context, req, connectionString);
+        return handleTransition(context, req, connectionString, actor);
     }
 
     if (req.method === 'POST' && req.params && req.params.action === 'edit') {
@@ -35,7 +36,7 @@ module.exports = async function (context, req) {
 
     // --- POST: create a new receipt ---
     if (req.method === 'POST') {
-        return handlePost(context, req, connectionString);
+        return handlePost(context, req, connectionString, actor);
     }
 
     context.res = {
@@ -59,8 +60,8 @@ async function handleEdit(context, req, connectionString) {
     }
     const types = ['Carton','Satchel','Pallet','Crate','Basket','Parcel','Stillage','IBC','Loose Freight','Other'];
     const measure = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 99999999.99;
-    if (b.items.some(i => !i || !Number.isInteger(i.id) || !types.includes(i.type) || !Number.isInteger(i.qty) || i.qty < 1 || i.qty > 2147483647 || !measure(i.weight) || ['length','width','height'].some(k => i[k] !== null && !measure(i[k]))) ||
-        new Set(b.items.map(i=>i.id)).size !== b.items.length) return respond(400,{error:'Invalid freight items'});
+    if (b.items.some(i => !i || (i.id !== null && (!Number.isInteger(i.id) || i.id < 1)) || !types.includes(i.type) || !Number.isInteger(i.qty) || i.qty < 1 || i.qty > 2147483647 || !measure(i.weight) || ['length','width','height'].some(k => i[k] !== null && !measure(i[k]))) ||
+        new Set(b.items.filter(i=>i.id !== null).map(i=>i.id)).size !== b.items.filter(i=>i.id !== null).length) return respond(400,{error:'Invalid freight items'});
     let tx;
     try {
         const pool = await sql.connect(connectionString);
@@ -71,17 +72,19 @@ async function handleEdit(context, req, connectionString) {
         const old = result.recordset[0];
         if (!old) { await tx.rollback(); return respond(404,{error:'Receipt not found'}); }
         if (new Date(old.updated_at_utc).getTime() !== new Date(b.updatedAt).getTime()) { await tx.rollback(); return respond(409,{error:'Record changed; reopen it before editing'}); }
-        const staff = (await tx.request().input('name',sql.NVarChar,actor.name).query('SELECT id,display_name FROM Staff WHERE display_name=@name AND is_active=1')).recordset[0];
-        if (!staff) { await tx.rollback(); return respond(403,{error:'Your Microsoft display name must match an active freight staff record'}); }
+        const staff = await provisionStaff(tx, actor);
         const before = (await tx.request().input('id',sql.BigInt,old.id).query('SELECT id,item_type AS type,quantity AS qty,weight_kg AS weight,length_cm AS length,width_cm AS width,height_cm AS height FROM FreightItems WHERE receipt_id=@id ORDER BY id')).recordset;
-        if (before.length !== b.items.length || before.some(i=>!b.items.some(x=>x.id===i.id))) { await tx.rollback(); return respond(409,{error:'Freight lines changed; reopen the receipt'}); }
+        if (b.items.some(i=>i.id !== null && !before.some(x=>x.id===i.id))) { await tx.rollback(); return respond(409,{error:'Freight lines changed; reopen the receipt'}); }
         const changes = {};
         for (const k of ['supplier','site','po','reference','connote','notes']) {
             const next = b[k].trim();
             if (String(old[k] || '') !== next) changes[k] = {from:old[k],to:next};
         }
         const itemChanges = [];
+        const removed = before.filter(i=>!b.items.some(x=>x.id===i.id));
+        for (const item of removed) itemChanges.push({id:item.id,action:'removed',from:item});
         for (const item of b.items) {
+            if (item.id === null) { itemChanges.push({action:'added',to:item}); continue; }
             const prior = before.find(i=>i.id===item.id);
             const diff = {};
             for (const k of ['type','qty','weight','length','width','height']) if (prior[k] !== item[k]) diff[k]={from:prior[k],to:item[k]};
@@ -90,7 +93,16 @@ async function handleEdit(context, req, connectionString) {
         if (itemChanges.length) changes.items=itemChanges;
         if (!Object.keys(changes).length) { await tx.rollback(); return respond(200,{success:true,changed:false}); }
         await tx.request().input('id',sql.BigInt,old.id).input('supplier',sql.NVarChar,b.supplier.trim()).input('site',sql.NVarChar,b.site.trim()).input('po',sql.NVarChar,b.po).input('ref',sql.NVarChar,b.reference.trim()||null).input('connote',sql.NVarChar,b.connote.trim()||null).input('notes',sql.NVarChar(sql.MAX),b.notes.trim()||null).query('UPDATE FreightReceipts SET supplier=@supplier,delivery_site=@site,po_number=@po,other_reference=@ref,connote=@connote,notes=@notes,updated_at_utc=SYSUTCDATETIME() WHERE id=@id');
+        for (const item of removed) {
+            await tx.request().input('receipt',sql.BigInt,old.id).input('id',sql.Int,item.id).query('DELETE FROM FreightItems WHERE id=@id AND receipt_id=@receipt');
+        }
         for (const item of b.items) {
+            if (item.id === null) {
+                const inserted = await tx.request().input('receipt',sql.BigInt,old.id).input('type',sql.NVarChar,item.type).input('qty',sql.Int,item.qty).input('weight',sql.Decimal(10,2),item.weight).input('l',sql.Decimal(10,2),item.length).input('w',sql.Decimal(10,2),item.width).input('h',sql.Decimal(10,2),item.height).query('INSERT INTO FreightItems (receipt_id,item_type,quantity,weight_kg,length_cm,width_cm,height_cm) OUTPUT INSERTED.id VALUES (@receipt,@type,@qty,@weight,@l,@w,@h)');
+                const entry = itemChanges.find(c=>c.action==='added' && c.to===item);
+                entry.id = inserted.recordset[0].id;
+                continue;
+            }
             await tx.request().input('receipt',sql.BigInt,old.id).input('id',sql.Int,item.id).input('type',sql.NVarChar,item.type).input('qty',sql.Int,item.qty).input('weight',sql.Decimal(10,2),item.weight).input('l',sql.Decimal(10,2),item.length).input('w',sql.Decimal(10,2),item.width).input('h',sql.Decimal(10,2),item.height).query('UPDATE FreightItems SET item_type=@type,quantity=@qty,weight_kg=@weight,length_cm=@l,width_cm=@w,height_cm=@h WHERE id=@id AND receipt_id=@receipt');
         }
         await tx.request().input('id',sql.BigInt,old.id).input('status',sql.NVarChar,old.current_status).input('loc',sql.Int,old.current_location_id).input('user',sql.Int,staff.id).input('name',sql.NVarChar,staff.display_name).input('note',sql.NVarChar(sql.MAX),JSON.stringify(changes)).query("INSERT INTO LifecycleEvents (receipt_id,event_type,previous_status,new_status,previous_location_id,new_location_id,performed_by_user_id,performed_by_display_name,performed_at_utc,note) VALUES (@id,'DETAILS_EDITED',@status,@status,@loc,@loc,@user,@name,SYSUTCDATETIME(),@note)");
@@ -353,7 +365,7 @@ async function handleGet(context, req, connectionString) {
 }
 
 // ========== HANDLE TRANSITION ==========
-async function handleTransition(context, req, connectionString) {
+async function handleTransition(context, req, connectionString, actor) {
     try {
         const grNumber = req.params.grNumber;
         const body = req.body || {};
@@ -362,13 +374,6 @@ async function handleTransition(context, req, connectionString) {
             context.res = {
                 status: 400,
                 body: JSON.stringify({ error: 'Missing targetStatus' })
-            };
-            return;
-        }
-        if (!body.receivedBy) {
-            context.res = {
-                status: 400,
-                body: JSON.stringify({ error: 'Missing receivedBy (staff name)' })
             };
             return;
         }
@@ -419,13 +424,8 @@ async function handleTransition(context, req, connectionString) {
                 newLocationId = oldLocationId;
             }
 
-            const staffResult = await transaction.request()
-                .input('displayName', sql.NVarChar, body.receivedBy)
-                .query(`SELECT id FROM Staff WHERE display_name = @displayName`);
-            if (staffResult.recordset.length === 0) {
-                throw new Error(`Staff member "${body.receivedBy}" not found`);
-            }
-            const userId = staffResult.recordset[0].id;
+            const staff = await provisionStaff(transaction, actor);
+            const userId = staff.id;
 
             const now = new Date().toISOString();
             await transaction.request()
@@ -455,7 +455,7 @@ async function handleTransition(context, req, connectionString) {
                 .input('oldLocationId', sql.Int, oldLocationId)
                 .input('newLocationId', sql.Int, newLocationId)
                 .input('userId', sql.Int, userId)
-                .input('displayName', sql.NVarChar, body.receivedBy)
+                .input('displayName', sql.NVarChar, staff.display_name)
                 .input('performedAt', sql.DateTime2, now)
                 .input('note', sql.NVarChar, eventNote)
                 .query(`
@@ -503,9 +503,9 @@ async function handleTransition(context, req, connectionString) {
 }
 
 // ========== HANDLE POST (Create Receipt) ==========
-async function handlePost(context, req, connectionString) {
+async function handlePost(context, req, connectionString, actor) {
     const body = req.body || {};
-    const required = ['supplier', 'site', 'po', 'receivedBy'];
+    const required = ['supplier', 'site', 'po'];
     const missing = required.filter(f => !body[f]);
     if (missing.length) {
         context.res = {
@@ -583,13 +583,8 @@ async function handlePost(context, req, connectionString) {
                 locationId = locationResult.recordset[0].id;
             }
 
-            const staffResult = await transaction.request()
-                .input('displayName', sql.NVarChar, body.receivedBy)
-                .query(`SELECT id FROM Staff WHERE display_name = @displayName`);
-            if (staffResult.recordset.length === 0) {
-                throw new Error(`Staff member "${body.receivedBy}" not found`);
-            }
-            const userId = staffResult.recordset[0].id;
+            const staff = await provisionStaff(transaction, actor);
+            const userId = staff.id;
 
             const now = new Date().toISOString();
             const receiptResult = await transaction.request()
@@ -609,7 +604,7 @@ async function handlePost(context, req, connectionString) {
                 .input('status', sql.NVarChar, 'Goods Received')
                 .input('locationId', sql.Int, locationId)
                 .input('userId', sql.Int, userId)
-                .input('displayName', sql.NVarChar, body.receivedBy)
+                .input('displayName', sql.NVarChar, staff.display_name)
                 .input('receivedAt', sql.DateTime2, now)
                 .query(`
                     INSERT INTO FreightReceipts (
@@ -657,7 +652,7 @@ async function handlePost(context, req, connectionString) {
                 .input('newStatus', sql.NVarChar, 'Goods Received')
                 .input('newLocationId', sql.Int, locationId)
                 .input('userId', sql.Int, userId)
-                .input('displayName', sql.NVarChar, body.receivedBy)
+                .input('displayName', sql.NVarChar, staff.display_name)
                 .input('performedAt', sql.DateTime2, now)
                 .input('note', sql.NVarChar, 'Supplier freight received at Perth Warehouse')
                 .query(`
@@ -700,7 +695,7 @@ async function handlePost(context, req, connectionString) {
                     supplier: body.supplier,
                     site: body.site,
                     location: body.location || null,
-                    receivedBy: body.receivedBy,
+                    receivedBy: staff.display_name,
                     receivedAt: now,
                     itemCount: body.items.length,
                     totalQty: body.items.reduce((a, i) => a + Number(i.qty || 0), 0),
