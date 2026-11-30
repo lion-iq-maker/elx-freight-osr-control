@@ -1,7 +1,10 @@
+const { requireOperations } = require('../src/auth');
 const sql = require('mssql');
 const crypto = require('crypto');
 
 module.exports = async function (context, req) {
+    const actor = requireOperations(context, req);
+    if (!actor) return;
     const connectionString = process.env.SQL_CONNECTION_STRING;
     if (!connectionString) {
         context.res = {
@@ -45,12 +48,8 @@ module.exports = async function (context, req) {
 // allowlist of Entra object IDs. Never trust a name supplied by the browser.
 async function handleEdit(context, req, connectionString) {
     const respond = (status, body) => { context.res = {status, body: JSON.stringify(body)}; };
-    const principalId = String(req.headers['x-ms-client-principal-id'] || '').toLowerCase();
-    const principalName = String(req.headers['x-ms-client-principal-name'] || '');
-    const allowed = String(process.env.RECEIPT_EDIT_ALLOWED_PRINCIPALS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
-    if (process.env.RECEIPT_EDIT_AUTH_ENABLED !== 'true' || !principalId || !principalName || !allowed.includes(principalId)) {
-        return respond(403, {error:'Receipt editing requires an authorised ELX sign-in'});
-    }
+    const actor = requireOperations(context, req);
+    if (!actor) return;
     const b = req.body || {};
     const text = (v, max) => typeof v === 'string' && v.trim().length <= max;
     if (!req.params.grNumber || !text(b.supplier,200) || !b.supplier.trim() || !text(b.site,100) || !b.site.trim() ||
@@ -72,12 +71,8 @@ async function handleEdit(context, req, connectionString) {
         const old = result.recordset[0];
         if (!old) { await tx.rollback(); return respond(404,{error:'Receipt not found'}); }
         if (new Date(old.updated_at_utc).getTime() !== new Date(b.updatedAt).getTime()) { await tx.rollback(); return respond(409,{error:'Record changed; reopen it before editing'}); }
-        // An authenticated editor must also be mapped to an existing staff record.
-        const staffMap = JSON.parse(process.env.RECEIPT_EDIT_STAFF_MAP || '{}');
-        const staffName = staffMap[principalId];
-        if (typeof staffName !== 'string' || !staffName) { await tx.rollback(); return respond(403,{error:'Editor has no staff mapping'}); }
-        const staff = (await tx.request().input('name',sql.NVarChar,staffName).query('SELECT id,display_name FROM Staff WHERE display_name=@name AND is_active=1')).recordset[0];
-        if (!staff) { await tx.rollback(); return respond(403,{error:'Editor is not active staff'}); }
+        const staff = (await tx.request().input('name',sql.NVarChar,actor.name).query('SELECT id,display_name FROM Staff WHERE display_name=@name AND is_active=1')).recordset[0];
+        if (!staff) { await tx.rollback(); return respond(403,{error:'Your Microsoft display name must match an active freight staff record'}); }
         const before = (await tx.request().input('id',sql.BigInt,old.id).query('SELECT id,item_type AS type,quantity AS qty,weight_kg AS weight,length_cm AS length,width_cm AS width,height_cm AS height FROM FreightItems WHERE receipt_id=@id ORDER BY id')).recordset;
         if (before.length !== b.items.length || before.some(i=>!b.items.some(x=>x.id===i.id))) { await tx.rollback(); return respond(409,{error:'Freight lines changed; reopen the receipt'}); }
         const changes = {};
