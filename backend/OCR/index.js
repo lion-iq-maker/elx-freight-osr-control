@@ -1,4 +1,7 @@
+const { requireOperations } = require('../src/auth');
 module.exports = async function (context, req) {
+    const actor = requireOperations(context, req);
+    if (!actor) return;
     const endpoint = process.env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT;
     const key = process.env.AZURE_DOCUMENT_INTELLIGENCE_KEY;
 
