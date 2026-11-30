@@ -414,19 +414,19 @@
 <script src="https://alcdn.msauth.net/browser/2.35.0/js/msal-browser.min.js"></script>
 <style>body:not(.elx-authenticated) > :not(#authGate):not(script){display:none!important} body.elx-authenticated #authGate{display:none!important} #authGate{min-height:100dvh;display:grid;place-items:center;background:#f4f6f8;padding:20px} #authGate .auth-card{width:min(420px,100%);background:white;border-radius:18px;padding:32px;box-shadow:0 12px 40px #0002;text-align:center;border-top:5px solid #e31b23} #authGate h1{font-size:26px;color:#111827} #authGate p{color:#475569}</style>
 <style>
-  /* Keep authentication controls inside the existing header grid cell. */
+  /* Keep account controls in the sidebar footer. */
   .header > div:first-child { min-width: 0; }
-  .header .auth-actions { align-items: center; flex-wrap: nowrap; flex-shrink: 0; gap: 8px; }
-  #authUser { font-size: 12px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sidebar .auth-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+  #authUser { font-size:12px; font-weight:750; color:white; flex:1 1 80px; min-width:0; overflow-wrap:anywhere; }
   main:has(> #kpiSection.hidden) { grid-template-rows: var(--header-h) minmax(0, 1fr) !important; }
   #view-reports > .panel.fill { grid-template-rows: auto auto minmax(0, 1fr); }
   @media (min-width:700px) and (max-width:1180px) and (pointer:coarse) {
     main:has(> #kpiSection.hidden) { grid-template-rows: auto minmax(0,1fr) !important; }
-    #authUser { max-width: 90px; font-size: 10px; }
+    #authUser { font-size: 11px; }
   }
   @media (max-width:699px) {
-    .header .auth-actions { flex-wrap: wrap; }
-    #authUser { max-width: 100px; }
+    .sidebar .auth-actions { flex-wrap: wrap; }
+    #authUser { max-width: none; }
   }
 </style>
 </head>
@@ -443,12 +443,12 @@
         <div class="nav-item" data-view="reports"><span class="nav-icon">▥</span>Reports</div>
         <div class="nav-item disabled" data-view="settings" aria-disabled="true"><span class="nav-icon">⚙</span>Admin / Settings</div>
       </nav>
-      <div class="sidebar-bottom"><div class="role-card"><div class="name">ELX Warehouse Team</div><div class="meta">Perth Warehouse · Perth Dyno Freight</div></div></div>
+      <div class="sidebar-bottom"><div class="role-card auth-actions"><span id="authUser"></span><button class="btn btn-light" id="authLogout">Sign out</button></div></div>
     </aside>
     <main>
       <section class="header">
         <div><div class="eyebrow">● Live freight lifecycle</div><h2 id="pageTitle">ELX Freight Control</h2><p id="pageSubtitle">Perth Dyno freight visibility from supplier receipt to site delivery and invoice readiness.</p></div>
-        <div class="header-actions auth-actions"><span id="authUser"></span><button class="btn btn-light" id="authLogout">Sign out</button></div>
+        
       </section>
       <section class="kpi-grid" id="kpiSection"></section>
       <section class="view-stage">
@@ -1557,35 +1557,87 @@
         </div>`;
     }
 
+    // Minimal dependency-free OOXML workbook writer. ZIP entries use STORE (no compression).
+    function reportXlsxZip(files) {
+      const encoder = new TextEncoder();
+      const parts = [], central = [];
+      let offset = 0, centralSize = 0;
+      const crc32 = bytes => {
+        let crc = 0xffffffff;
+        for (const byte of bytes) {
+          crc ^= byte;
+          for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+        }
+        return (crc ^ 0xffffffff) >>> 0;
+      };
+      for (const [path, text] of Object.entries(files)) {
+        const name = encoder.encode(path), data = encoder.encode(text), crc = crc32(data);
+        const local = new Uint8Array(30 + name.length), l = new DataView(local.buffer);
+        l.setUint32(0, 0x04034b50, true); l.setUint16(4, 20, true);
+        l.setUint16(12, 33, true);
+        l.setUint32(14, crc, true); l.setUint32(18, data.length, true);
+        l.setUint32(22, data.length, true); l.setUint16(26, name.length, true);
+        local.set(name, 30);
+        const entry = new Uint8Array(46 + name.length), c = new DataView(entry.buffer);
+        c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true);
+        c.setUint16(14, 33, true);
+        c.setUint32(16, crc, true); c.setUint32(20, data.length, true);
+        c.setUint32(24, data.length, true); c.setUint16(28, name.length, true);
+        c.setUint32(42, offset, true); entry.set(name, 46);
+        parts.push(local, data); central.push(entry);
+        offset += local.length + data.length; centralSize += entry.length;
+      }
+      const end = new Uint8Array(22), e = new DataView(end.buffer);
+      e.setUint32(0, 0x06054b50, true);
+      e.setUint16(8, central.length, true); e.setUint16(10, central.length, true);
+      e.setUint32(12, centralSize, true); e.setUint32(16, offset, true);
+      return new Blob([...parts, ...central, end], {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+    }
+
     function exportReportExcel() {
       if (!currentReportRecords.length) return showToast("No report rows to export");
-
-      const headers = ["ELX GR","Date","Supplier","PO","Delivery Site","Items","Total Qty","Total Weight (kg)","Length (cm)","Width (cm)","Height (cm)","Location","Status","Received By"];
-      const rows = currentReportRecords.map(reportRowValues);
-
-      const html = `<!doctype html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="utf-8"><style>
-        body{font-family:Arial,sans-serif;color:#111827}
-        table{border-collapse:collapse;font-family:Arial,sans-serif;font-size:10pt}
-        th{background:#e31b23;color:#fff;font-weight:bold;padding:9px;border-bottom:2px solid #111827;white-space:nowrap;font-size:11pt}
-        td{padding:8px 9px;border-bottom:1px solid #d7dce2;white-space:nowrap;font-size:10.5pt;color:#111827;font-weight:600}
-        .title{font-size:22pt;font-weight:bold;color:#111827}
-        .accent{font-size:18pt;font-weight:bold;color:#e31b23}
-        .sub{font-size:10pt;color:#475569;font-weight:600}
-      </style></head><body><table>
-        <tr><td colspan="14" class="title"><img src="https://energylogistix.com.au/wp/wp-content/uploads/2021/10/ELX-Identity-RGBREVTAG.png" alt="Energy LogistiX" style="width:260px;height:auto;vertical-align:middle;"></td></tr>
-        <tr><td colspan="14" class="accent">PERTH DYNO FREIGHT REPORT</td></tr>
-        <tr><td colspan="14" class="sub">Generated ${esc(new Date().toLocaleString("en-AU"))} | ${esc($("reportDateFrom").value)} to ${esc($("reportDateTo").value)}</td></tr>
-        <tr>${headers.map(h=>"<th>"+esc(h)+"</th>").join("")}</tr>
-        ${rows.map(row=>"<tr>"+row.map(v=>"<td>"+esc(v ?? "")+"</td>").join("")+"</tr>").join("")}
-        <tr><td colspan="14" class="sub">Energy LogistiX | Supply Chain Partners</td></tr>
-      </table></body></html>`;
-
-      const blob = new Blob([html], { type: "application/vnd.ms-excel;charset=utf-8" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `ELX-Perth-Dyno-Freight-Report-${$("reportDateFrom").value}-to-${$("reportDateTo").value}.xls`;
-      a.click();
-      URL.revokeObjectURL(a.href);
+      try {
+        const headers = ["ELX GR","Date","Supplier","PO","Delivery Site","Items","Total Qty","Total Weight (kg)","Length (cm)","Width (cm)","Height (cm)","Location","Status","Received By"];
+        const rows = currentReportRecords.map(reportRowValues);
+        const ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
+        const declaration = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+        // All user-entered text is written as literal inline strings, never formulas.
+        const xml = v => Array.from(String(v ?? "")).filter(ch => {
+          const n=ch.codePointAt(0);
+          return n===9||n===10||n===13||(n>=32&&n<=0xd7ff)||(n>=0xe000&&n<=0xfffd)||n>=0x10000;
+        }).join("").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+        const cell = (v, col, row, style, numeric=false) => {
+          const ref = String.fromCharCode(65+col)+row;
+          const n = Number(v);
+          if (numeric && v!=="" && v!=null && Number.isFinite(n))
+            return '<c r="'+ref+'" s="'+style+'"><v>'+n+'</v></c>';
+          return '<c r="'+ref+'" s="'+style+'" t="inlineStr"><is><t xml:space="preserve">'+xml(v)+'</t></is></c>';
+        };
+        const line = (values, row, style=0, numeric=false) => '<row r="'+row+'">'+values.map((v,i)=>cell(v,i,row,style,numeric&&(i===6||i===7))).join("")+'</row>';
+        const from = $("reportDateFrom").value, to = $("reportDateTo").value;
+        const last = rows.length+4;
+        const widths = [27,23,30,18,24,32,14,20,18,18,18,24,25,26];
+        const sheet = declaration+'<worksheet xmlns="'+ns+'"><dimension ref="A1:N'+last+'"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="17"/><cols>'+widths.map((w,i)=>'<col min="'+(i+1)+'" max="'+(i+1)+'" width="'+w+'" customWidth="1"/>').join("")+'</cols><sheetData>'+line(["Energy LogistiX"],1,2)+line(["PERTH DYNO FREIGHT REPORT"],2,2)+line(["Generated "+new Date().toLocaleString("en-AU")+" | "+from+" to "+to],3)+line(headers,4,1)+rows.map((r,i)=>line(r,i+5,0,true)).join("")+'</sheetData><autoFilter ref="A4:N'+last+'"/><mergeCells count="3"><mergeCell ref="A1:N1"/><mergeCell ref="A2:N2"/><mergeCell ref="A3:N3"/></mergeCells></worksheet>';
+        const styles = declaration+'<styleSheet xmlns="'+ns+'"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="16"/><color rgb="FFE31B23"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE31B23"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+        const blob = reportXlsxZip({
+          "[Content_Types].xml": declaration+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+          "_rels/.rels": declaration+'<Relationships xmlns="'+pkg+'"><Relationship Id="rId1" Type="'+rel+'/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+          "xl/workbook.xml": declaration+'<workbook xmlns="'+ns+'" xmlns:r="'+rel+'"><sheets><sheet name="Freight Report" sheetId="1" r:id="rId1"/></sheets></workbook>',
+          "xl/_rels/workbook.xml.rels": declaration+'<Relationships xmlns="'+pkg+'"><Relationship Id="rId1" Type="'+rel+'/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="'+rel+'/styles" Target="styles.xml"/></Relationships>',
+          "xl/worksheets/sheet1.xml": sheet,
+          "xl/styles.xml": styles
+        });
+        const a=document.createElement("a");
+        a.href=URL.createObjectURL(blob);
+        a.download="ELX-Perth-Dyno-Freight-Report-"+from+"-to-"+to+".xlsx";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+      } catch (err) {
+        console.error("Excel export error:",err);
+        showToast("Unable to generate Excel report");
+      }
     }
 
     function exportReportPdf() {
