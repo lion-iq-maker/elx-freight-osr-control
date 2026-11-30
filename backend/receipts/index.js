@@ -21,6 +21,15 @@ module.exports = async function (context, req) {
         return handleTransition(context, req, connectionString);
     }
 
+    if (req.method === 'POST' && req.params && req.params.action === 'edit') {
+        return handleEdit(context, req, connectionString);
+    }
+
+    if (req.method === 'POST' && req.params && (req.params.grNumber || req.params.action)) {
+        context.res = {status:405,body:JSON.stringify({error:'Unsupported receipt action'})};
+        return;
+    }
+
     // --- POST: create a new receipt ---
     if (req.method === 'POST') {
         return handlePost(context, req, connectionString);
@@ -31,6 +40,73 @@ module.exports = async function (context, req) {
         body: JSON.stringify({ error: 'Method not allowed' })
     };
 };
+
+// Receipt corrections require Azure App Service Authentication and an explicit
+// allowlist of Entra object IDs. Never trust a name supplied by the browser.
+async function handleEdit(context, req, connectionString) {
+    const respond = (status, body) => { context.res = {status, body: JSON.stringify(body)}; };
+    const principalId = String(req.headers['x-ms-client-principal-id'] || '').toLowerCase();
+    const principalName = String(req.headers['x-ms-client-principal-name'] || '');
+    const allowed = String(process.env.RECEIPT_EDIT_ALLOWED_PRINCIPALS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
+    if (process.env.RECEIPT_EDIT_AUTH_ENABLED !== 'true' || !principalId || !principalName || !allowed.includes(principalId)) {
+        return respond(403, {error:'Receipt editing requires an authorised ELX sign-in'});
+    }
+    const b = req.body || {};
+    const text = (v, max) => typeof v === 'string' && v.trim().length <= max;
+    if (!req.params.grNumber || !text(b.supplier,200) || !b.supplier.trim() || !text(b.site,100) || !b.site.trim() ||
+        !/^450\d{7}$/.test(b.po || '') || !text(b.reference,100) || !text(b.connote,100) || !text(b.notes,10000) ||
+        !Array.isArray(b.items) || !b.items.length || b.items.length > 100 || !b.updatedAt) {
+        return respond(400,{error:'Invalid receipt details'});
+    }
+    const types = ['Carton','Satchel','Pallet','Crate','Basket','Parcel','Stillage','IBC','Loose Freight','Other'];
+    const measure = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 99999999.99;
+    if (b.items.some(i => !i || !Number.isInteger(i.id) || !types.includes(i.type) || !Number.isInteger(i.qty) || i.qty < 1 || i.qty > 2147483647 || !measure(i.weight) || ['length','width','height'].some(k => i[k] !== null && !measure(i[k]))) ||
+        new Set(b.items.map(i=>i.id)).size !== b.items.length) return respond(400,{error:'Invalid freight items'});
+    let tx;
+    try {
+        const pool = await sql.connect(connectionString);
+        tx = new sql.Transaction(pool);
+        await tx.begin();
+        const result = await tx.request().input('gr',sql.NVarChar,req.params.grNumber).query(
+            'SELECT id,supplier,delivery_site AS site,po_number AS po,other_reference AS reference,connote,notes,current_status,current_location_id,updated_at_utc FROM FreightReceipts WITH (UPDLOCK,HOLDLOCK) WHERE gr_number=@gr');
+        const old = result.recordset[0];
+        if (!old) { await tx.rollback(); return respond(404,{error:'Receipt not found'}); }
+        if (new Date(old.updated_at_utc).getTime() !== new Date(b.updatedAt).getTime()) { await tx.rollback(); return respond(409,{error:'Record changed; reopen it before editing'}); }
+        // An authenticated editor must also be mapped to an existing staff record.
+        const staffMap = JSON.parse(process.env.RECEIPT_EDIT_STAFF_MAP || '{}');
+        const staffName = staffMap[principalId];
+        if (typeof staffName !== 'string' || !staffName) { await tx.rollback(); return respond(403,{error:'Editor has no staff mapping'}); }
+        const staff = (await tx.request().input('name',sql.NVarChar,staffName).query('SELECT id,display_name FROM Staff WHERE display_name=@name AND is_active=1')).recordset[0];
+        if (!staff) { await tx.rollback(); return respond(403,{error:'Editor is not active staff'}); }
+        const before = (await tx.request().input('id',sql.BigInt,old.id).query('SELECT id,item_type AS type,quantity AS qty,weight_kg AS weight,length_cm AS length,width_cm AS width,height_cm AS height FROM FreightItems WHERE receipt_id=@id ORDER BY id')).recordset;
+        if (before.length !== b.items.length || before.some(i=>!b.items.some(x=>x.id===i.id))) { await tx.rollback(); return respond(409,{error:'Freight lines changed; reopen the receipt'}); }
+        const changes = {};
+        for (const k of ['supplier','site','po','reference','connote','notes']) {
+            const next = b[k].trim();
+            if (String(old[k] || '') !== next) changes[k] = {from:old[k],to:next};
+        }
+        const itemChanges = [];
+        for (const item of b.items) {
+            const prior = before.find(i=>i.id===item.id);
+            const diff = {};
+            for (const k of ['type','qty','weight','length','width','height']) if (prior[k] !== item[k]) diff[k]={from:prior[k],to:item[k]};
+            if (Object.keys(diff).length) itemChanges.push({id:item.id,changes:diff});
+        }
+        if (itemChanges.length) changes.items=itemChanges;
+        if (!Object.keys(changes).length) { await tx.rollback(); return respond(200,{success:true,changed:false}); }
+        await tx.request().input('id',sql.BigInt,old.id).input('supplier',sql.NVarChar,b.supplier.trim()).input('site',sql.NVarChar,b.site.trim()).input('po',sql.NVarChar,b.po).input('ref',sql.NVarChar,b.reference.trim()||null).input('connote',sql.NVarChar,b.connote.trim()||null).input('notes',sql.NVarChar(sql.MAX),b.notes.trim()||null).query('UPDATE FreightReceipts SET supplier=@supplier,delivery_site=@site,po_number=@po,other_reference=@ref,connote=@connote,notes=@notes,updated_at_utc=SYSUTCDATETIME() WHERE id=@id');
+        for (const item of b.items) {
+            await tx.request().input('receipt',sql.BigInt,old.id).input('id',sql.Int,item.id).input('type',sql.NVarChar,item.type).input('qty',sql.Int,item.qty).input('weight',sql.Decimal(10,2),item.weight).input('l',sql.Decimal(10,2),item.length).input('w',sql.Decimal(10,2),item.width).input('h',sql.Decimal(10,2),item.height).query('UPDATE FreightItems SET item_type=@type,quantity=@qty,weight_kg=@weight,length_cm=@l,width_cm=@w,height_cm=@h WHERE id=@id AND receipt_id=@receipt');
+        }
+        await tx.request().input('id',sql.BigInt,old.id).input('status',sql.NVarChar,old.current_status).input('loc',sql.Int,old.current_location_id).input('user',sql.Int,staff.id).input('name',sql.NVarChar,staff.display_name).input('note',sql.NVarChar(sql.MAX),JSON.stringify(changes)).query("INSERT INTO LifecycleEvents (receipt_id,event_type,previous_status,new_status,previous_location_id,new_location_id,performed_by_user_id,performed_by_display_name,performed_at_utc,note) VALUES (@id,'DETAILS_EDITED',@status,@status,@loc,@loc,@user,@name,SYSUTCDATETIME(),@note)");
+        await tx.commit();
+        return respond(200,{success:true,changed:true});
+    } catch (e) {
+        if (tx) { try { await tx.rollback(); } catch (_) {} }
+        context.log.error('Receipt edit failed',e);
+        return respond(500,{error:'Unable to save receipt corrections'});
+    }
+}
 
 // ========== HANDLE GET ==========
 async function handleGet(context, req, connectionString) {
