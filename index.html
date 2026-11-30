@@ -673,7 +673,7 @@
         <div id="grDetailBody" style="min-height:0;">Loading...</div>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-light" id="grDetailUpdateBtn">Update Lifecycle</button>
+        <button class="btn btn-light" id="grDetailEditBtn" disabled>Edit Details</button><button class="btn btn-light" id="grDetailUpdateBtn">Update Lifecycle</button>
         <button class="btn btn-primary" id="closeGrDetailBtn">Close</button>
       </div>
     </div>
@@ -2123,6 +2123,8 @@
       const body  = document.getElementById('grDetailBody');
       if (!modal || !body) return;
 
+      $("grDetailEditBtn").disabled = true;
+      $("grDetailUpdateBtn").disabled = true;
       title.textContent = grNumber;
       body.innerHTML = '<div style="padding:12px;color:#64748b;">Loading...</div>';
       modal.classList.add('open');
@@ -2218,6 +2220,9 @@
           ` : ''}
         `;
 
+        $("grDetailEditBtn").disabled = false;
+        $("grDetailUpdateBtn").disabled = false;
+        $("grDetailEditBtn").onclick = () => editGrDetails(r);
         document.getElementById('grDetailUpdateBtn').onclick = () => {
           modal.classList.remove('open');
           openMove(r.grNumber);
@@ -2226,6 +2231,43 @@
         console.error('GR detail error:', err);
         body.innerHTML = `<div style="padding:12px;color:#b91c1c;">Error: ${esc(err.message)}</div>`;
       }
+    }
+
+    function editGrDetails(r) {
+      const body = $("grDetailBody");
+      const fields = [["supplier","Supplier / Sender"],["site","Delivery Site"],["po","PO Number"],["reference","Other Reference(s)"],["connote","Connote / Consignment"],["notes","Notes"]];
+      body.innerHTML = '<div class="detail-box"><strong>Correct freight details</strong><p>Original GR, receiving timestamp, staff and lifecycle are preserved.</p><div class="field-grid">'+fields.map(([k,label])=>'<div class="field"><label>'+label+'</label><input id="editGR_'+k+'" value="'+esc(r[k] ?? "")+'"></div>').join("")+'</div></div><div class="detail-box" style="overflow:auto;margin-top:10px"><strong>Freight items</strong><table class="items-table"><tbody id="editGRItems"></tbody></table></div><div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-light" id="editGRCancel">Cancel</button><button class="btn btn-green" id="editGRSave">Save Changes</button><a class="btn btn-light" id="editGRSignIn" target="_blank" rel="noopener">ELX Sign In</a></div><p id="editGRError" role="alert" style="color:#b91c1c"></p>';
+      $("editGRSignIn").href = API_BASE.replace(/\/api\/?$/, "") + "/.auth/login/aad";
+      $("grDetailUpdateBtn").disabled = true;
+      $("grDetailEditBtn").disabled = true;
+      for (const item of r.items || []) {
+        const tr = makeItemRow(item);
+        tr.dataset.itemId = String(item.id);
+        tr.querySelector(".removeItem")?.remove();
+        $("editGRItems").appendChild(tr);
+      }
+      $("editGRCancel").onclick = () => showGrDetail(r.grNumber);
+      $("editGRSave").onclick = async () => {
+        const btn = $("editGRSave");
+        const error = $("editGRError");
+        const data = Object.fromEntries(fields.map(([k])=>[k,$("editGR_"+k).value.trim()]));
+        if (!data.supplier || !data.site || !/^450\d{7}$/.test(data.po)) { error.textContent="Supplier, delivery site and a valid 450 PO are required."; return; }
+        const value = (tr,cls) => tr.querySelector(cls).value.trim();
+        const number = (tr,cls) => value(tr,cls)===""?null:Number(value(tr,cls));
+        data.items = [...$("editGRItems").querySelectorAll("tr")].map(tr=>({id:Number(tr.dataset.itemId),type:value(tr,".itemType"),qty:number(tr,".itemQty"),weight:number(tr,".itemWeight"),length:number(tr,".itemLength"),width:number(tr,".itemWidth"),height:number(tr,".itemHeight")}));
+        if (!data.items.length || data.items.some(i=>!i.type || !Number.isInteger(i.qty) || i.qty<1 || i.weight===null || !Number.isFinite(i.weight) || i.weight<0 || [i.length,i.width,i.height].some(v=>v!==null && (!Number.isFinite(v)||v<0)))) { error.textContent="Check item type, quantity, weight and dimensions."; return; }
+        data.updatedAt=r.updatedAt;
+        btn.disabled=true; error.textContent="";
+        try {
+          const res=await fetch(API_BASE+"/receipts/"+encodeURIComponent(r.grNumber)+"/edit",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+          const result=await res.json().catch(()=>({}));
+          if (!res.ok) throw Error(result.error || (res.status===403?"Sign in as an authorised ELX editor.":"Unable to save corrections."));
+          showToast("Freight details saved");
+          renderAll();
+          await showGrDetail(r.grNumber);
+        } catch(e) { error.textContent=e.message; }
+        finally { btn.disabled=false; }
+      };
     }
 
     function closeGrDetail() {
