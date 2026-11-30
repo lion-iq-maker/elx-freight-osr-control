@@ -509,7 +509,7 @@
                 <table class="items-table"><tbody id="itemsBody"></tbody></table>
                 <button class="btn btn-ghost" id="addItemBtn">+ Add Freight Item</button>
                 <div style="margin-top:14px;font-weight:900;font-size:12px;">Receiving Details</div>
-                <div class="field-grid" style="margin-top:9px;"><div class="field clear-master-wrap" data-master-key="staff" data-master-endpoint="staff" data-master-input="receivedBy"><label>Received By <span class="req">*</span></label><input id="receivedBy" list="staffOptions" placeholder="Select or type staff member"><button type="button" class="clear-master-btn" data-clear-target="receivedBy" aria-label="Clear Received By">×</button><button type="button" class="master-list-btn" aria-label="Manage Received By list">▾</button><div class="master-option-menu"></div><datalist id="staffOptions"></datalist></div><div class="field clear-master-wrap" data-master-key="locations" data-master-endpoint="locations" data-master-input="location"><label>Location</label><input id="location" list="locationOptions" placeholder="Select or type receiving location"><button type="button" class="clear-master-btn" data-clear-target="location" aria-label="Clear Location">×</button><button type="button" class="master-list-btn" aria-label="Manage Location list">▾</button><div class="master-option-menu"></div><datalist id="locationOptions"></datalist></div></div>
+                <div class="field-grid" style="margin-top:9px;"><div class="field"><label>Received By <span class="req">*</span></label><input id="receivedBy" readonly placeholder="Verified Microsoft identity"><small>Automatically assigned from your sign-in</small></div><div class="field clear-master-wrap" data-master-key="locations" data-master-endpoint="locations" data-master-input="location"><label>Location</label><input id="location" list="locationOptions" placeholder="Select or type receiving location"><button type="button" class="clear-master-btn" data-clear-target="location" aria-label="Clear Location">×</button><button type="button" class="master-list-btn" aria-label="Manage Location list">▾</button><div class="master-option-menu"></div><datalist id="locationOptions"></datalist></div></div>
 
                 <div class="field" style="margin-top:9px;">
                   <label>Freight Photo (box / pallet)</label>
@@ -603,7 +603,7 @@
         </div>
         <div class="view" id="view-settings">
           <div class="tab-grid">
-            <div class="panel fill"><div class="panel-head"><div><h3>ELX Staff</h3><p>Controls Received By and Updated By dropdowns.</p></div></div><div class="scroll-area"><div class="field"><label>Add ELX Staff Member</label><div style="display:flex;gap:9px;"><input id="newStaff" placeholder="Staff name"><button class="btn btn-primary" id="addStaffBtn">Add</button></div></div><div class="admin-list" id="staffList"></div></div></div>
+            <div class="panel fill"><div class="panel-head"><div><h3>ELX Staff</h3><p>Access is managed through Microsoft Entra ID.</p></div></div><div class="scroll-area"><div class="detail-box-lite">Staff identity is provisioned automatically at sign-in.</div><div class="admin-list" id="staffList"></div></div></div>
             <div class="panel fill"><div class="panel-head"><div><h3>Receiving Locations</h3><p>Manage receiving locations, holding areas and dispatch zones.</p></div></div><div class="scroll-area"><div class="field"><label>Add Cage / Zone</label><div style="display:flex;gap:9px;"><input id="newLocation" placeholder="New location"><button class="btn btn-primary" id="addLocationBtn">Add</button></div></div><div class="admin-list" id="locationList"></div></div></div>
           </div>
         </div>
@@ -654,7 +654,7 @@
     </div>
   </div>
 
-  <div class="modal-backdrop" id="moveModal"><div class="modal" style="width:min(720px,100%);"><div class="modal-head"><div><h3>Update Freight Lifecycle</h3><p id="moveTitle" style="margin:4px 0 0;color:#64748b;font-size:13px;"></p></div><button class="close" id="closeMoveModal">×</button></div><div class="modal-body" style="grid-template-columns:1fr;"><div class="field-grid"><div class="field"><label>Workflow Status</label><select id="moveStatus"></select></div><div class="field"><label>Location / Cage</label><select id="moveLocation"></select></div><div class="field"><label>Updated By</label><select id="moveUser"></select></div><div class="field"><label>Movement Note</label><input id="moveNote" placeholder="e.g. freight cleared for dispatch"></div></div></div><div class="modal-actions"><button class="btn btn-light" id="cancelMoveBtn">Cancel</button><button class="btn btn-primary" id="saveMoveBtn">Save Update</button></div></div></div>
+  <div class="modal-backdrop" id="moveModal"><div class="modal" style="width:min(720px,100%);"><div class="modal-head"><div><h3>Update Freight Lifecycle</h3><p id="moveTitle" style="margin:4px 0 0;color:#64748b;font-size:13px;"></p></div><button class="close" id="closeMoveModal">×</button></div><div class="modal-body" style="grid-template-columns:1fr;"><div class="field-grid"><div class="field"><label>Workflow Status</label><select id="moveStatus"></select></div><div class="field"><label>Location / Cage</label><select id="moveLocation"></select></div><div class="field"><label>Updated By</label><input id="moveUser" readonly></div><div class="field"><label>Movement Note</label><input id="moveNote" placeholder="e.g. freight cleared for dispatch"></div></div></div><div class="modal-actions"><button class="btn btn-light" id="cancelMoveBtn">Cancel</button><button class="btn btn-primary" id="saveMoveBtn">Save Update</button></div></div></div>
 
   <div class="modal-backdrop" id="receiptModal">
     <div class="modal" style="width:min(920px,100%);">
@@ -709,10 +709,12 @@
     const AUTH_SCOPE = "api://592f1aa0-c3ca-4712-abf4-b3ad86d10bea/user_impersonation";
     const AUTH_GROUP = "4e7e74df-63f5-4db5-a594-75a40137a58d";
     const AUTH_REDIRECT = "https://lion-iq-maker.github.io/elx-freight-osr-control/";
-    let authClient, authAccount, authReady = false;
+    let authClient, authAccount, currentStaff, authReady = false;
     const nativeFetch = window.fetch.bind(window);
     function lockApp(message) {
       authReady = false;
+      currentStaff = null;
+      document.getElementById("receivedBy").value = "";
       document.body.classList.remove("elx-authenticated");
       document.getElementById("authMessage").textContent = message || "";
     }
@@ -756,7 +758,12 @@
         authReady = true;
         const check = await apiFetch(API_BASE + "/staff");
         if (!check.ok) throw Error("API access not authorised.");
-        document.getElementById("authUser").textContent = authAccount.name || authAccount.username;
+        const identity = await check.json();
+        if (!identity.currentStaff?.id || !identity.currentStaff?.displayName) throw Error("Verified staff identity missing");
+        currentStaff = identity.currentStaff;
+        state.staff = [currentStaff.displayName];
+        document.getElementById("authUser").textContent = currentStaff.displayName;
+        document.getElementById("receivedBy").value = currentStaff.displayName;
         document.body.classList.add("elx-authenticated");
         await loadStaffAndLocations();
         setView("dashboard");
@@ -1733,7 +1740,6 @@
         const el = $(id);
         if (el) el.innerHTML = arr.map(x => `<option value="${esc(x)}"></option>`).join("");
       };
-      datalist("staffOptions", state.staff || []);
       datalist("locationOptions", state.locations || []);
       datalist("siteOptions", state.sites || []);
       datalist("supplierOptions", state.suppliers || []);
@@ -1796,7 +1802,7 @@
     function clearReceive() {
       ["supplier","po","reference","connote","notes"].forEach(id=>$(id).value="");
       $("site").value="";
-      $("receivedBy").value="";
+      $("receivedBy").value=currentStaff?.displayName || "";
       if ($("location")) $("location").value = "";
       lastOcrExtraction = null;
       labelPhotoBase64 = null;
@@ -2471,17 +2477,7 @@
             locationSelect.value = r.location || 'General Receiving Area';
         }
 
-        const userSelect = document.getElementById('moveUser');
-        if (userSelect) {
-            userSelect.innerHTML = '';
-            state.staff.forEach(staff => {
-                const opt = document.createElement('option');
-                opt.value = staff;
-                opt.textContent = staff;
-                userSelect.appendChild(opt);
-            });
-            userSelect.value = r.receivedBy || state.staff[0] || 'ELX Warehouse Admin';
-        }
+        document.getElementById('moveUser').value = currentStaff?.displayName || "";
 
         $("moveNote").value = "";
         $("moveModal").classList.add("open");
@@ -2603,7 +2599,6 @@
 
     async function loadStaffAndLocations() {
       const loaders = [
-        ['staff', 'staff', d => d.staff.map(x=>x.displayName)],
         ['locations', 'locations', d => d.locations.map(x=>x.name)],
         ['suppliers', 'suppliers', d => d.suppliers.map(x=>x.name)],
         ['delivery-sites', 'sites', d => d.deliverySites.map(x=>x.name)]
@@ -2653,10 +2648,6 @@
     populateLocationDropdown();
     populateLocationFilter();
 
-    $("addStaffBtn").onclick = async function() {
-      const v = $("newStaff").value.trim();
-      if(v) { await upsertMaster('staff', x=>({displayName:x}), 'staff', v); $("newStaff").value=""; }
-    };
     $("addLocationBtn").onclick = async function() {
       const v = $("newLocation").value.trim();
       if(v) { await upsertMaster('locations', x=>({name:x}), 'locations', v); $("newLocation").value=""; }
