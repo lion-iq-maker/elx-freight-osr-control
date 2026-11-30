@@ -413,6 +413,22 @@
   <script src="./vendor/jspdf.plugin.autotable.min.js"></script>
 <script src="https://alcdn.msauth.net/browser/2.35.0/js/msal-browser.min.js"></script>
 <style>body:not(.elx-authenticated) > :not(#authGate):not(script){display:none!important} body.elx-authenticated #authGate{display:none!important} #authGate{min-height:100dvh;display:grid;place-items:center;background:#f4f6f8;padding:20px} #authGate .auth-card{width:min(420px,100%);background:white;border-radius:18px;padding:32px;box-shadow:0 12px 40px #0002;text-align:center;border-top:5px solid #e31b23} #authGate h1{font-size:26px;color:#111827} #authGate p{color:#475569}</style>
+<style>
+  /* Keep authentication controls inside the existing header grid cell. */
+  .header > div:first-child { min-width: 0; }
+  .header .auth-actions { align-items: center; flex-wrap: nowrap; flex-shrink: 0; gap: 8px; }
+  #authUser { font-size: 12px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  main:has(> #kpiSection.hidden) { grid-template-rows: var(--header-h) minmax(0, 1fr) !important; }
+  #view-reports > .panel.fill { grid-template-rows: auto auto minmax(0, 1fr); }
+  @media (min-width:700px) and (max-width:1180px) and (pointer:coarse) {
+    main:has(> #kpiSection.hidden) { grid-template-rows: auto minmax(0,1fr) !important; }
+    #authUser { max-width: 90px; font-size: 10px; }
+  }
+  @media (max-width:699px) {
+    .header .auth-actions { flex-wrap: wrap; }
+    #authUser { max-width: 100px; }
+  }
+</style>
 </head>
 <body>
 <section id="authGate"><div class="auth-card"><div style="font-weight:900;font-size:25px">Energy <span style="color:#e31b23">LogistiX</span></div><h1>ELX Freight Control</h1><p>Perth Dyno Freight Management</p><button id="authLogin" class="btn btn-dark" disabled>Sign in with Microsoft</button><p id="authMessage" role="status">Checking session…</p></div></section>
@@ -432,8 +448,9 @@
     <main>
       <section class="header">
         <div><div class="eyebrow">● Live freight lifecycle</div><h2 id="pageTitle">ELX Freight Control</h2><p id="pageSubtitle">Perth Dyno freight visibility from supplier receipt to site delivery and invoice readiness.</p></div>
+        <div class="header-actions auth-actions"><span id="authUser"></span><button class="btn btn-light" id="authLogout">Sign out</button></div>
       </section>
-      <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px"><span id="authUser"></span><button class="btn btn-light" id="authLogout">Sign out</button></div><section class="kpi-grid" id="kpiSection"></section>
+      <section class="kpi-grid" id="kpiSection"></section>
       <section class="view-stage">
         <div class="view active" id="view-dashboard">
           <div class="panel fill">
