@@ -955,19 +955,26 @@
       return true;
     }
 
-    // Match complete saved names only; never infer from a shared word.
-    // Multiple distinct master matches require operator review.
+    // Prefer unique full names, then a unique first word on a standalone
+    // label line (or immediately after an explicit supplier/site heading).
+    // Do not use first words embedded in addresses or unrelated text.
     function matchSavedOcrName(rawText, names) {
       const haystack = " " + normalizeMatchText(rawText) + " ";
-      const matches = new Map();
+      const candidates = new Map();
       for (const value of names || []) {
         const name = String(value || "").trim();
         const normalized = normalizeMatchText(name);
-        if (normalized && haystack.includes(" " + normalized + " ")) {
-          if (!matches.has(normalized)) matches.set(normalized, name);
-        }
+        if (normalized && !candidates.has(normalized)) candidates.set(normalized,name);
       }
-      return matches.size === 1 ? matches.values().next().value : "";
+      const full = [...candidates].filter(([normalized]) => haystack.includes(" " + normalized + " "));
+      if (full.length) return full.length === 1 ? full[0][1] : "";
+      const lines = String(rawText || "").split(/\r?\n/).map(normalizeMatchText);
+      const tokens = lines.map(line => line.replace(/^(?:supplier(?: sender)?|sender|shipper|delivery site|destination|site|from|deliver to|ship to)\s+/, ""));
+      const partial = [...candidates].filter(([normalized]) => {
+        const first = normalized.split(" ")[0];
+        return first.length >= 2 && tokens.includes(first);
+      });
+      return partial.length === 1 ? partial[0][1] : "";
     }
 
     function mapKnownSupplier(rawText) {
