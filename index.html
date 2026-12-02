@@ -955,88 +955,38 @@
       return true;
     }
 
-    function normalizeSupplierOcrText(rawText) {
-      const normalized = normalizeMatchText(rawText);
-
-      // OCR can occasionally prefix a supplier token with a stray digit,
-      // e.g. "7MM ELECTRICAL" instead of "MM ELECTRICAL".
-      // Remove only a leading digit prefix when the remainder is alphabetic.
-      return normalized
-        .split(" ")
-        .map(token => {
-          const match = token.match(/^\d+([a-z]{2,})$/);
-          return match ? match[1] : token;
-        })
-        .join(" ");
+    // Prefer unique full names, then a unique first word on a standalone
+    // label line (or immediately after an explicit supplier/site heading).
+    // Do not use first words embedded in addresses or unrelated text.
+    function matchSavedOcrName(rawText, names) {
+      const haystack = " " + normalizeMatchText(rawText) + " ";
+      const candidates = new Map();
+      for (const value of names || []) {
+        const name = String(value || "").trim();
+        const normalized = normalizeMatchText(name);
+        if (normalized && !candidates.has(normalized)) candidates.set(normalized,name);
+      }
+      const full = [...candidates].filter(([normalized]) => haystack.includes(" " + normalized + " "));
+      if (full.length) return full.length === 1 ? full[0][1] : "";
+      const lines = String(rawText || "").split(/\r?\n/).map(normalizeMatchText);
+      const tokens = lines.map(line => line.replace(/^(?:supplier(?: sender)?|sender|shipper|delivery site|destination|site|from|deliver to|ship to)\s+/, ""));
+      const partial = [...candidates].filter(([normalized]) => {
+        const first = normalized.split(" ")[0];
+        return first.length >= 2 && tokens.includes(first);
+      });
+      return partial.length === 1 ? partial[0][1] : "";
     }
 
     function mapKnownSupplier(rawText) {
-      const haystack = " " + normalizeMatchText(rawText) + " ";
-      const cleanedHaystack = " " + normalizeSupplierOcrText(rawText) + " ";
-      const siteNames = new Set(
-        cleanKnownSites(state.sites || []).map(v => normalizeMatchText(v))
-      );
-      const suppliers = [...new Set(
-        (state.suppliers || [])
-          .map(v => String(v || "").trim())
-          .filter(Boolean)
-          .filter(name => !siteNames.has(normalizeMatchText(name)))
-          .filter(name => isPlausibleSupplierName(name))
-      )];
-
-      // Prefer the strongest full-name match.
-      const fullMatches = suppliers
-        .filter(name => {
-          const normalized = normalizeMatchText(name);
-          return normalized && (
-            haystack.includes(" " + normalized + " ") ||
-            cleanedHaystack.includes(" " + normalized + " ")
-          );
-        })
-        .sort((a,b) => b.length - a.length);
-      if (fullMatches.length) return fullMatches[0];
-
-      // Then match the first word of a known supplier. If several suppliers
-      // share that same first word, do not guess.
-      const byFirstWord = new Map();
-      suppliers.forEach(name => {
-        const first = normalizeMatchText(name).split(" ")[0];
-        if (!first || first.length < 3) return;
-        if (!byFirstWord.has(first)) byFirstWord.set(first, []);
-        byFirstWord.get(first).push(name);
-      });
-
-      for (const [first, names] of byFirstWord.entries()) {
-        if (
-          (haystack.includes(" " + first + " ") ||
-           cleanedHaystack.includes(" " + first + " ")) &&
-          names.length === 1
-        ) {
-          return names[0];
-        }
-      }
-      return "";
+      const siteNames = new Set(cleanKnownSites(state.sites || []).map(normalizeMatchText));
+      const suppliers = (state.suppliers || [])
+        .filter(name => !siteNames.has(normalizeMatchText(name)))
+        .filter(isPlausibleSupplierName);
+      return matchSavedOcrName(rawText, suppliers);
     }
 
     function mapKnownSite(rawText) {
-      const haystack = " " + normalizeMatchText(rawText) + " ";
-      const sites = cleanKnownSites(state.sites || []);
-
-      // Prefer full site name first.
-      const fullMatches = sites
-        .filter(name => {
-          const normalized = normalizeMatchText(name);
-          return normalized && haystack.includes(" " + normalized + " ");
-        })
-        .sort((a,b) => b.length - a.length);
-      if (fullMatches.length) return fullMatches[0];
-
-      // Then allow any meaningful word from the saved site name.
-      for (const site of sites) {
-        const words = normalizeMatchText(site).split(" ").filter(w => w.length >= 4);
-        if (words.some(word => haystack.includes(" " + word + " "))) return site;
-      }
-      return "";
+      return matchSavedOcrName(rawText, cleanKnownSites(state.sites || []));
     }
 
     function extractOcrTokenValue(rawText, labels) {
