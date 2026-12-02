@@ -1053,6 +1053,33 @@
       return "";
     }
 
+    // Only fill freight attributes supported by unambiguous raw label evidence.
+    function inferFreightAttributes(rawText) {
+      const raw = String(rawText || "");
+      const unique = values => [...new Set(values)];
+      const result = {};
+      const weights = unique([...raw.matchAll(/(?<![\w.,-])(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilograms?)\b/gi)].map(m => Number(m[1])).filter(Number.isFinite));
+      if (weights.length === 1) result.weight = weights[0];
+      const dimensions = unique([...raw.matchAll(/(?<![\w.,-])(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)(?![\d.,])(?:\s*(mm|cm|m)\b)?/gi)].map(m => {
+        const scale = m[4]?.toLowerCase() === "mm" ? 0.1 : m[4]?.toLowerCase() === "m" ? 100 : 1;
+        return m.slice(1,4).map(v => Number((Number(v)*scale).toFixed(6))).join("|");
+      }));
+      if (dimensions.length === 1) {
+        const [length,width,height] = dimensions[0].split("|").map(Number);
+        if ([length,width,height].every(Number.isFinite)) Object.assign(result,{length,width,height});
+      }
+      const types = {"carton":"Carton","satchel":"Satchel","pallet":"Pallet","crate":"Crate","basket":"Basket","parcel":"Parcel","stillage":"Stillage","ibc":"IBC","loose freight":"Loose Freight"};
+      const pattern = /\b(cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose\s+freight)\b/gi;
+      const canonical = v => types[v.toLowerCase().replace(/\s+/g," ").replace(/s$/,"")];
+      const found = unique([...raw.matchAll(pattern)].map(m=>canonical(m[1])).filter(Boolean));
+      if (found.length === 1) {
+        result.itemType = found[0];
+        const quantities = unique([...raw.matchAll(/(?<![\w.,-])(\d+)\s+(cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose\s+freight)\b/gi)].filter(m=>canonical(m[2])===found[0]).map(m=>Number(m[1])).filter(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647));
+        if (quantities.length === 1) result.qty = quantities[0];
+      }
+      return result;
+    }
+
     function mapPerthDynoOcr(extracted, rawText) {
       const mapped = { ...(extracted || {}) };
       const raw = String(rawText || "");
@@ -1081,6 +1108,10 @@
       mapped.reference = reference || "";
       mapped.connote = connote || "";
 
+      const freight = inferFreightAttributes(raw);
+      for (const key of ['itemType','qty','weight','length','width','height']) {
+        if (freight[key] !== undefined && (mapped[key] === undefined || mapped[key] === null || mapped[key] === '')) mapped[key] = freight[key];
+      }
       return mapped;
     }
 
