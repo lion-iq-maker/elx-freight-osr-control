@@ -1125,6 +1125,40 @@
       return {rows,warning:warnings.join(" ")};
     }
 
+    // Infer row boundaries from the evidence in a complete sequence of
+    // description, quantity, kg weight and dimension cells, not a type whitelist.
+    function inferUnnumberedFreightRows(rawText) {
+      const lines=String(rawText||"").split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+      const candidates=[];
+      for(let i=0;i+3<lines.length;i++){
+        const [t,q,w,d]=lines.slice(i,i+4);
+        if(!/^[a-z]+(?:[ \t]+[a-z]+){0,3}$/i.test(t)||/\b(?:total|weight|quantity|description|dimensions|supplier|destination|consignment|reference|shipment|fragile|items|pieces)\b/i.test(t))continue;
+        const qm=q.match(/^(?:[x×]\s*)?(\d+)$/i)||q.match(/^\(\s*(\d+)\s*\)$/);
+        if(!qm||!Number.isSafeInteger(Number(qm[1]))||Number(qm[1])<=0||Number(qm[1])>2147483647)continue;
+        const wm=w.match(/^((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)\s*kg$/i);
+        if(!wm&&!/^[-–—]+$/.test(w))continue;
+        const attrs=inferFreightAttributes(d);
+        if(!/^[-–—]+$/.test(d)&&(!/^\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?$/i.test(d)||attrs.length===undefined))continue;
+        const known=/^(?:cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose[ \t]+freight)$/i.test(t);
+        const row={itemType:known?inferFreightAttributes(t).itemType:"Other",qty:Number(qm[1])};
+        if(wm)row.weight=Number(wm[1].replace(/,/g,""));
+        if(row.weight!==undefined&&!Number.isFinite(row.weight))continue;
+        if(attrs.length!==undefined)Object.assign(row,{length:attrs.length,width:attrs.width,height:attrs.height});
+        candidates.push({index:i,row,unknown:known?"":t});
+        i+=3;
+      }
+      // Require at least two complete adjacent row structures; do not
+      // treat an isolated arbitrary description as a freight table.
+      if(candidates.length<2||!candidates.some((v,i)=>i>0&&v.index===candidates[i-1].index+4))return null;
+      const rows=candidates.map(v=>v.row);
+      const warnings=["Headerless freight rows detected; verify all items and measurements against the label."];
+      const unknown=[...new Set(candidates.map(v=>v.unknown).filter(Boolean))];
+      if(unknown.length)warnings.push("Unlisted freight type(s) "+unknown.join(", ")+" mapped to Other.");
+      if(rows.some(v=>v.weight===undefined||v.length===undefined))warnings.push("Missing measurements remain blank.");
+      if(rows.some(v=>[v.length,v.width,v.height].some(n=>n>=1000)))warnings.push("Large unitless dimensions interpreted as cm; verify measurement units.");
+      return {rows,warning:warnings.join(" ")};
+    }
+
     function inferMultipleFreightRows(rawText) {
       const raw = String(rawText || "");
       const typePattern = /\b(?:cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose[ \t]+freight)\b/gi;
@@ -1240,7 +1274,7 @@
       mapped.reference = reference || "";
       mapped.connote = connote || "";
 
-      const multiple = inferCellTableFreightRows(raw) || inferNumberedFreightRows(raw) || inferMultipleFreightRows(raw);
+      const multiple = inferCellTableFreightRows(raw) || inferNumberedFreightRows(raw) || inferUnnumberedFreightRows(raw) || inferMultipleFreightRows(raw);
       if (multiple) {
         for (const key of ['itemType','qty','weight','length','width','height']) delete mapped[key];
         mapped.freightRows = multiple.rows;
