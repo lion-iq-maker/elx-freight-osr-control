@@ -550,10 +550,15 @@
                   <option value="">All Locations</option>
                 </select>
               </div>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;">
+                <button class="btn btn-primary" id="bulkDispatchBtn" disabled>Dispatch selected (0)</button>
+                <small id="bulkDispatchHint">Select visible Goods Received records. Up to 100 per batch.</small>
+              </div>
               <div class="table-wrap">
                 <table>
                   <thead>
                     <tr>
+                      <th><input type="checkbox" id="bulkSelectAll" aria-label="Select all visible eligible receipts" disabled></th>
                       <th>ELX GR</th>
                       <th>Supplier</th>
                       <th>PO</th>
@@ -1446,7 +1451,46 @@
         </div>`;
     }
 
+    let trackingRenderVersion=0, trackingRows=new Map(), bulkBusy=false;
+    function resetBulkSelection(){
+      trackingRows=new Map();
+      $("bulkSelectAll").checked=false;
+      $("bulkSelectAll").indeterminate=false;
+      $("bulkSelectAll").disabled=true;
+      $("bulkDispatchBtn").disabled=true;
+      $("bulkDispatchBtn").textContent=bulkBusy?"Dispatching...":"Dispatch selected (0)";
+    }
+    function bulkChecks(){return [...$("trackingBody").querySelectorAll(".bulkReceiptCheck")].filter(c=>trackingRows.get(c.dataset.id)?.status==="Goods Received");}
+    function syncBulkSelection(){
+      const all=bulkChecks(),n=all.filter(c=>c.checked).length;
+      $("bulkSelectAll").disabled=bulkBusy||!all.length;
+      $("bulkSelectAll").checked=all.length>0&&n===all.length;
+      $("bulkSelectAll").indeterminate=n>0&&n<all.length;
+      $("bulkDispatchBtn").disabled=bulkBusy||!n||n>100;
+      $("bulkDispatchBtn").textContent=bulkBusy?"Dispatching...":"Dispatch selected ("+n+")";
+      $("bulkDispatchHint").textContent=n>100?"Select no more than 100 receipts.":"Select visible Goods Received records. Up to 100 per batch.";
+      for(const c of all)c.disabled=bulkBusy;
+    }
+    $("bulkSelectAll").onchange=()=>{for(const c of bulkChecks())c.checked=$("bulkSelectAll").checked;syncBulkSelection();};
+    $("trackingBody").addEventListener("change",e=>{if(e.target.classList.contains("bulkReceiptCheck"))syncBulkSelection();});
+    $("bulkDispatchBtn").onclick=async()=>{
+      if(bulkBusy)return;
+      const ids=bulkChecks().filter(c=>c.checked).map(c=>c.dataset.id);
+      if(!ids.length||ids.length>100)return;
+      if(!window.confirm("Dispatch "+ids.length+" selected receipts?\n\n"+ids.join("\n")+"\n\nExisting locations will be retained."))return;
+      bulkBusy=true;syncBulkSelection();
+      try{
+        const res=await apiFetch(API_BASE+"/receipts/bulk-dispatch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({grNumbers:ids})});
+        const data=await res.json();
+        if(!res.ok)throw Error(data.error||"Dispatch failed");
+        showToast(data.count+" receipts dispatched");
+      }catch(err){showToast(err.message+" Refreshing records.");}
+      finally{bulkBusy=false;renderAll();}
+    };
+
     async function renderTracking() {
+        const requestVersion = ++trackingRenderVersion;
+        resetBulkSelection();
         const search = document.getElementById('searchInput').value.trim();
         const statusFilter = document.getElementById('statusFilter').value;
         const location = document.getElementById('locationFilter').value || activeLocationFilter;
@@ -1455,7 +1499,7 @@
         const dates = getInclusiveDates(from, to);
         if (!dates) return;
 
-        document.getElementById('trackingBody').innerHTML = '<tr><td colspan="14">Loading...</td></tr>';
+        document.getElementById('trackingBody').innerHTML = '<tr><td colspan="15">Loading...</td></tr>';
 
         try {
             const dailyResults = await Promise.all(
@@ -1471,6 +1515,7 @@
                 })
             );
 
+            if(requestVersion!==trackingRenderVersion) return;
             const recordMap = new Map();
             dailyResults.forEach(data => {
                 (data.records || []).forEach(r => {
@@ -1485,6 +1530,7 @@
                 return bTime - aTime;
             });
 
+            trackingRows = new Map(records.map(r=>[r.grNumber,r]));
             let html = '';
             records.forEach(r => {
                 const itemsSummary = r.itemsSummary || '';
@@ -1492,6 +1538,7 @@
                 const totalWeight = r.totalWeight || 0;
                 html += `
                     <tr>
+                        <td><input type="checkbox" class="bulkReceiptCheck" aria-label="Select ${esc(r.grNumber)}" data-id="${esc(r.grNumber)}" ${r.status==="Goods Received"?"":"disabled"}></td>
                         <td><strong>${esc(r.grNumber)}</strong></td>
                         <td>${esc(r.supplier)}</td>
                         <td>${esc(r.po || '-')}</td>
@@ -1513,13 +1560,15 @@
                 `;
             });
 
-            document.getElementById('trackingBody').innerHTML = html || '<tr><td colspan="14">No records found.</td></tr>';
+            document.getElementById('trackingBody').innerHTML = html || '<tr><td colspan="15">No records found.</td></tr>';
+            syncBulkSelection();
             document.querySelectorAll('.updateBtn').forEach(b => b.onclick = () => openMove(b.dataset.id));
             document.querySelectorAll('.viewGrBtn').forEach(b => b.onclick = () => showGrDetail(b.dataset.id));
 
         } catch (err) {
+            if(requestVersion!==trackingRenderVersion) return;
             console.error('Tracking error:', err);
-            document.getElementById('trackingBody').innerHTML = '<tr><td colspan="14">Error loading data. Please try again.</td></tr>';
+            document.getElementById('trackingBody').innerHTML = '<tr><td colspan="15">Error loading data. Please try again.</td></tr>';
         }
     }
 
@@ -2754,24 +2803,8 @@
     function openMove(id) {
         let r = state.records.find(x => x.id === id);
 
-        if (!r) {
-            const rows = document.querySelectorAll('#trackingBody tr');
-            for (const row of rows) {
-                const grNumber = row.querySelector('td:first-child strong')?.textContent;
-                if (grNumber === id) {
-                    const cells = row.querySelectorAll('td');
-                    r = {
-                        id: grNumber,
-                        supplier: cells[1]?.textContent || '',
-                        site: cells[3]?.textContent || '',
-                        status: cells[8]?.textContent || '',
-                        location: cells[7]?.textContent || '',
-                        receivedBy: state.staff[0] || 'ELX Warehouse Admin'
-                    };
-                    break;
-                }
-            }
-        }
+        const tracked=trackingRows.get(id);
+        if(tracked) r={...tracked,id:tracked.grNumber};
 
         if (!r) {
             showToast('Record not found');
