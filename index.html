@@ -1091,6 +1091,12 @@
         if (/^1[ \t]+\d{1,3}(?:,\d{3})+(?:\.\d+)?[ \t]*(?:kg|kgs|kilograms?)$/i.test(original.trim())) {
           clean = clean.replace(/^1[ \t]+/,"");
         }
+        // OCR may read a vertical table border as a trailing 1.
+        // Only remove that glyph after a complete kg measurement.
+        // Do not strip arbitrary numeric suffixes or join separate weights.
+        if (/^\d+(?:\.\d+)?[ \t]*(?:kg|kgs|kilograms?)[ \t]+1$/i.test(clean)) {
+          clean = clean.replace(/[ \t]+1$/,"");
+        }
         // A printed dash denotes an absent measurement, not a new group.
         if (/^[-–—]+$/.test(clean)) continue;
         // Remove isolated OCR table bars before checking a measurement.
