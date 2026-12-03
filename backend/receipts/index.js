@@ -23,6 +23,7 @@ module.exports = async function (context, req) {
         return handleGet(context, req, connectionString);
     }
 
+    if (req.method === 'POST' && req.params?.grNumber === 'bulk-status' && !req.params.action) return handleBulkStatus(context,req,connectionString,actor);
     if (req.method === 'POST' && req.params?.grNumber === 'bulk-dispatch' && !req.params.action) {
         return handleBulkDispatch(context, req, connectionString, actor);
     }
@@ -403,6 +404,53 @@ async function handleGet(context, req, connectionString) {
 }
 
 // ========== HANDLE TRANSITION ==========
+const BULK_STATUSES=['Goods Received','Location Assigned','Ready for Dispatch','Dispatched','Delivered','Ready to Invoice','Rejected'];
+function validateBulkStatus(body){
+    const rows=body?.receipts;
+    if(!BULK_STATUSES.includes(body?.targetStatus)||!Array.isArray(rows)||rows.length<1||rows.length>100||
+       rows.some(r=>!r||typeof r.grNumber!=='string'||!/^ELX-GR-\d{8}-\d{5,10}$/.test(r.grNumber)||!BULK_STATUSES.includes(r.expectedStatus)||r.expectedStatus===body.targetStatus||typeof r.updatedAt!=='string'||!Number.isFinite(Date.parse(r.updatedAt)))||
+       new Set(rows.map(r=>r.grNumber)).size!==rows.length||
+       (body.note!==undefined&&(typeof body.note!=='string'||body.note.length>1000))||
+       (body.targetStatus==='Rejected'&&!body.note?.trim()))return null;
+    return [...rows].sort((a,b)=>a.grNumber.localeCompare(b.grNumber));
+}
+async function handleBulkStatus(context,req,connectionString,actor){
+    const respond=(status,body)=>{context.res={status,body:JSON.stringify(body)};};
+    const rows=validateBulkStatus(req.body);
+    if(!rows)return respond(400,{error:'Invalid selection, target status or rejection reason.'});
+    const target=req.body.targetStatus,note=req.body.note?.trim()||'';
+    let tx;
+    try{
+        const pool=await sql.connect(connectionString);
+        tx=new sql.Transaction(pool);await tx.begin();
+        const receipts=[];
+        for(const selected of rows){
+            const result=await tx.request().input('gr',sql.NVarChar,selected.grNumber).query('SELECT id,gr_number,current_status,current_location_id,updated_at_utc FROM dbo.FreightReceipts WITH (UPDLOCK,HOLDLOCK) WHERE gr_number=@gr');
+            const row=result.recordset[0];
+            if(!row||row.current_status!==selected.expectedStatus||new Date(row.updated_at_utc).getTime()!==Date.parse(selected.updatedAt)){
+                await tx.rollback();tx=null;
+                return respond(409,{error:selected.grNumber+' changed since selection. No selected receipts were updated. Refresh and review.'});
+            }
+            receipts.push(row);
+        }
+        const staff=await provisionStaff(tx,actor);
+        for(const row of receipts){
+            const update=await tx.request().input('id',sql.BigInt,row.id).input('target',sql.NVarChar,target).input('old',sql.NVarChar,row.current_status).query('UPDATE dbo.FreightReceipts SET current_status=@target,updated_at_utc=SYSUTCDATETIME() WHERE id=@id AND current_status=@old');
+            if(update.rowsAffected[0]!==1)throw Error('Receipt changed');
+            await tx.request().input('id',sql.BigInt,row.id).input('loc',sql.Int,row.current_location_id).input('staff',sql.Int,staff.id).input('name',sql.NVarChar,staff.display_name)
+                .input('old',sql.NVarChar,row.current_status).input('target',sql.NVarChar,target).input('event',sql.NVarChar,target==='Rejected'?'REJECTED':'STATUS_CHANGE')
+                .input('note',sql.NVarChar,note||('Bulk status update: '+row.current_status+' to '+target))
+                .query('INSERT INTO dbo.LifecycleEvents (receipt_id,event_type,previous_status,new_status,previous_location_id,new_location_id,performed_by_user_id,performed_by_display_name,performed_at_utc,note) VALUES (@id,@event,@old,@target,@loc,@loc,@staff,@name,SYSUTCDATETIME(),@note)');
+        }
+        await tx.commit();tx=null;
+        return respond(200,{success:true,count:rows.length,targetStatus:target});
+    }catch(error){
+        if(tx)try{await tx.rollback();}catch(_){}
+        context.log.error('Bulk status update failed',error);
+        return respond(500,{error:'Bulk update failed. Refresh and verify before retrying.'});
+    }
+}
+
 function validateBulkDispatch(body) {
     const ids=body?.grNumbers;
     if(!Array.isArray(ids)||ids.length<1||ids.length>100||
