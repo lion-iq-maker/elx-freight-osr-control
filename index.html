@@ -1493,7 +1493,7 @@
       $("bulkSelectAll").indeterminate=n>0&&n<eligible.length;
       $("bulkTargetStatus").disabled=bulkBusy;
       $("bulkDispatchBtn").disabled=bulkBusy||!n||n>100||!STATUS.includes(target);
-      $("bulkDispatchBtn").textContent=bulkBusy?"Updating...":"Update selected ("+n+")";
+      $("bulkDispatchBtn").textContent=bulkBusy?"Updating...":(target?"Set "+n+" to "+target:"Update selected ("+n+")");
       $("bulkDispatchHint").textContent=n>100?"Select no more than 100 receipts.":"Select visible records and choose a status. Records already at that status are excluded.";
     }
     $("bulkTargetStatus").onchange=syncBulkSelection;
@@ -1510,7 +1510,6 @@
         if(!reason?.trim()||reason.trim().length>1000){showToast("A rejection reason of 1–1000 characters is required");return;}
         note=reason.trim();
       }
-      if(!window.confirm("Update "+receipts.length+" selected receipts to "+target+"?\n\n"+receipts.map(r=>r.grNumber+" ("+r.expectedStatus+" → "+target+")").join("\n")+"\n\nExisting locations will be retained."))return;
       bulkBusy=true;syncBulkSelection();
       try{
         const res=await apiFetch(API_BASE+"/receipts/bulk-status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({receipts,targetStatus:target,note})});
