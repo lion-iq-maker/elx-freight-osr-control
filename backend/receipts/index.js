@@ -503,6 +503,31 @@ async function handleTransition(context, req, connectionString, actor) {
 }
 
 // ========== HANDLE POST (Create Receipt) ==========
+// Compare the complete multiset of freight lines, independent of row order.
+// SQL stores measurements at two decimal places. Preserve null vs zero.
+function freightSignature(items) {
+    const numeric = v => v === null || v === undefined || v === '' ? null : Number(Number(v).toFixed(2));
+    return JSON.stringify(items.map(i => JSON.stringify([
+        String(i.type).trim().toLowerCase(), Number(i.qty), numeric(i.weight),
+        numeric(i.length), numeric(i.width), numeric(i.height)
+    ])).sort());
+}
+function normalizedText(v) { return String(v || '').trim().toLowerCase().replace(/\s+/g,' '); }
+function isPotentialDuplicate(body, existing) {
+    if (normalizedText(body.supplier) !== normalizedText(existing.supplier) ||
+        normalizedText(body.site) !== normalizedText(existing.site)) return false;
+    // Distinct explicit consignment or delivery reference distinguishes deliveries.
+    for (const key of ['connote','reference']) {
+        const a=normalizedText(body[key]), b=normalizedText(existing[key]);
+        if (a && b && a!==b) return false;
+    }
+    return freightSignature(body.items) === freightSignature(existing.items);
+}
+async function acquireReceiptLock(tx, resource) {
+    await tx.request().input('resource',sql.NVarChar(255),resource).query(
+        "DECLARE @r int; EXEC @r=sys.sp_getapplock @Resource=@resource,@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=15000; IF @r<0 THROW 50002,'Receipt is busy; retry shortly',1;");
+}
+
 async function handlePost(context, req, connectionString, actor) {
     const body = req.body || {};
     const required = ['supplier', 'site', 'po'];
@@ -524,12 +549,18 @@ async function handlePost(context, req, connectionString, actor) {
         return;
     }
 
-    if (!Array.isArray(body.items) || body.items.length === 0) {
-        context.res = {
-            status: 400,
-            body: JSON.stringify({ error: 'At least one freight item is required' })
-        };
-        return;
+    const types=['Carton','Satchel','Pallet','Crate','Basket','Parcel','Stillage','IBC','Loose Freight','Other'];
+    const measure=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=99999999.99;
+    const validText=(v,max)=>typeof v==='string'&&v.trim().length>0&&v.trim().length<=max;
+    if(!validText(body.supplier,200)||!validText(body.site,100)||
+       ['reference','connote'].some(k=>body[k]!=null&&(typeof body[k]!=='string'||body[k].trim().length>100))||
+       !Array.isArray(body.items)||!body.items.length||body.items.length>100||
+       body.items.some(i=>!i||!types.includes(i.type)||!Number.isInteger(i.qty)||i.qty<1||i.qty>2147483647||!measure(i.weight)||['length','width','height'].some(k=>i[k]!=null&&!measure(i[k])))){
+        context.res={status:400,body:JSON.stringify({error:'Invalid freight details: complete item type, quantity and weight for each row.'})};return;
+    }
+    const requestId=body.requestId==null?'':String(body.requestId);
+    if(requestId&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)){
+        context.res={status:400,body:JSON.stringify({error:'Invalid submission identifier'})};return;
     }
 
     try {
@@ -538,6 +569,35 @@ async function handlePost(context, req, connectionString, actor) {
         await transaction.begin();
 
         try {
+            // Serialise all create requests for a PO, even across Function instances.
+            // A separate request lock makes retries safe even if the payload changes.
+            if(requestId) await acquireReceiptLock(transaction,'FreightSubmit:'+actor.id.toLowerCase()+':'+requestId.toLowerCase());
+            await acquireReceiptLock(transaction,'FreightPO:'+po);
+            const marker=requestId?'[submission:'+actor.id.toLowerCase()+':'+requestId.toLowerCase()+']':'';
+            if(marker){
+                const prior=await transaction.request().input('marker',sql.NVarChar,marker).query(
+                    "SELECT TOP (1) r.gr_number AS grNumber FROM LifecycleEvents e JOIN FreightReceipts r ON r.id=e.receipt_id WHERE e.event_type='GOODS_RECEIVED' AND LEFT(e.note,LEN(@marker))=@marker");
+                if(prior.recordset.length){
+                    await transaction.rollback();
+                    context.res={status:409,body:JSON.stringify({code:'RECEIPT_ALREADY_CREATED',error:'This submission already created a receipt.',grNumber:prior.recordset[0].grNumber})};return;
+                }
+            }
+            const candidates=await transaction.request().input('po',sql.NVarChar,po).query(
+                "SELECT r.id,r.gr_number AS grNumber,r.supplier,r.delivery_site AS site,r.connote,r.other_reference AS reference,r.received_at_utc AS receivedAt,r.current_status AS status,i.item_type AS type,i.quantity AS qty,i.weight_kg AS weight,i.length_cm AS length,i.width_cm AS width,i.height_cm AS height FROM FreightReceipts r WITH (UPDLOCK,HOLDLOCK) JOIN FreightItems i WITH (HOLDLOCK) ON i.receipt_id=r.id WHERE r.po_number=@po");
+            const byReceipt=new Map();
+            for(const row of candidates.recordset){
+                if(!byReceipt.has(row.id))byReceipt.set(row.id,{...row,items:[]});
+                byReceipt.get(row.id).items.push(row);
+            }
+            const duplicates=[...byReceipt.values()].filter(row=>isPotentialDuplicate(body,row)).sort((a,b)=>a.grNumber.localeCompare(b.grNumber));
+            const duplicateKey=crypto.createHash('sha256').update(JSON.stringify([actor.id,requestId,po,normalizedText(body.supplier),normalizedText(body.site),normalizedText(body.reference),normalizedText(body.connote),freightSignature(body.items),duplicates.map(d=>d.grNumber)])).digest('hex');
+            const override=body.duplicateOverride;
+            const reason=typeof override?.reason==='string'?override.reason.trim():'';
+            if(duplicates.length && (!requestId||override?.key!==duplicateKey||reason.length<5||reason.length>120)){
+                await transaction.rollback();
+                context.res={status:409,body:JSON.stringify({code:'POTENTIAL_DUPLICATE',error:'Matching freight already received. Review the existing GR before confirming a genuine repeat delivery.',matches:duplicates.map(({grNumber,receivedAt,status})=>({grNumber,receivedAt,status})),duplicateKey})};return;
+            }
+            const auditNote=(marker?marker+' ':'')+(duplicates.length?'Duplicate override; matched '+duplicates.map(d=>d.grNumber).slice(0,3).join(', ')+(duplicates.length>3?' (+'+(duplicates.length-3)+' more)':'')+'; reason: '+reason:'Supplier freight received');
             const grDate = new Date().toISOString().slice(0, 10).replace(/-/g, '');
 
             // Atomic per-day sequence.
@@ -654,7 +714,7 @@ async function handlePost(context, req, connectionString, actor) {
                 .input('userId', sql.Int, userId)
                 .input('displayName', sql.NVarChar, staff.display_name)
                 .input('performedAt', sql.DateTime2, now)
-                .input('note', sql.NVarChar, 'Supplier freight received at Perth Warehouse')
+                .input('note', sql.NVarChar, auditNote)
                 .query(`
                     INSERT INTO LifecycleEvents (
                         receipt_id, event_type,

@@ -2055,7 +2055,9 @@
       }
     });
 
+    let receiptSubmission = null;
     function clearReceive() {
+      receiptSubmission = null;
       ["supplier","po","reference","connote","notes"].forEach(id=>$(id).value="");
       $("site").value="";
       $("receivedBy").value=currentStaff?.displayName || "";
@@ -2466,20 +2468,34 @@
       };
 
       const btn = $("confirmReceiveBtn");
+      if (btn.disabled) return;
+      const submissionFingerprint = JSON.stringify(payload);
+      if (!receiptSubmission || receiptSubmission.fingerprint !== submissionFingerprint) receiptSubmission = {fingerprint:submissionFingerprint,id:crypto.randomUUID()};
+      payload.requestId = receiptSubmission.id;
       btn.disabled = true;
       btn.textContent = "Saving...";
 
       try {
-        const response = await apiFetch(`${API_BASE}/receipts`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-          throw new Error(data.error || 'Failed to create receipt');
+        let data;
+        for (;;) {
+          const response = await apiFetch(`${API_BASE}/receipts`, {
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+          });
+          data=await response.json();
+          if(response.ok) break;
+          if(data.code==='RECEIPT_ALREADY_CREATED'){
+            showToast("Already saved as "+data.grNumber);
+            clearReceive();
+            setView("tracking");
+            return;
+          }
+          if(data.code!=='POTENTIAL_DUPLICATE') throw new Error(data.error || 'Failed to create receipt');
+          const matches=(data.matches||[]).map(m=>m.grNumber+" ("+m.status+")").join("\n");
+          if(!window.confirm("Potential duplicate freight:\n"+matches+"\n\nOnly continue if you have physically verified this is a separate delivery.")) return;
+          const reason=window.prompt("Enter reason for receiving identical freight again (5–120 characters):");
+          if(reason===null) return;
+          if(reason.trim().length<5||reason.trim().length>120){showToast("Enter a reason of 5–120 characters");return;}
+          payload.duplicateOverride={key:data.duplicateKey,reason:reason.trim()};
         }
 
         // Learn master data only after the GR has been successfully created.
