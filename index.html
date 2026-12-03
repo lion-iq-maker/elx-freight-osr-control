@@ -1024,7 +1024,14 @@
       const found = unique([...raw.matchAll(pattern)].map(m=>canonical(m[1])).filter(Boolean));
       if (found.length === 1) {
         result.itemType = found[0];
-        const quantities = unique([...raw.matchAll(/(?<![\w.,-])(\d+)\s+(cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose\s+freight)\b/gi)].filter(m=>canonical(m[2])===found[0]).map(m=>Number(m[1])).filter(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647));
+        const typeToken = "(cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose\\s+freight)";
+        const qtyBefore = new RegExp("(?<![\\w.,-])(\\d+)[ \\t]*(?:[x×][ \\t]*|[ \\t]+)"+typeToken+"\\b","gi");
+        const qtyAfter = new RegExp("\\b"+typeToken+"[ \\t]*(?:[x×:][ \\t]*(\\d+)(?![\\w.,-])|\\([ \\t]*(\\d+)[ \\t]*\\))","gi");
+        const candidates = [
+          ...[...raw.matchAll(qtyBefore)].filter(m=>canonical(m[2])===found[0]).map(m=>Number(m[1])),
+          ...[...raw.matchAll(qtyAfter)].filter(m=>canonical(m[1])===found[0]).map(m=>Number(m[2] ?? m[3]))
+        ];
+        const quantities = unique(candidates.filter(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647));
         if (quantities.length === 1) result.qty = quantities[0];
       }
       return result;
