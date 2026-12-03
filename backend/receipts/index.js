@@ -15,6 +15,9 @@ module.exports = async function (context, req) {
         return;
     }
 
+    if(req.method==='GET' && req.params?.grNumber==='po-history' && !req.params.action)
+        return handlePoHistory(context,req,connectionString);
+
     // --- GET: list receipts or single receipt with events ---
     if (req.method === 'GET') {
         return handleGet(context, req, connectionString);
@@ -51,14 +54,43 @@ module.exports = async function (context, req) {
 
 // Receipt corrections require Azure App Service Authentication and an explicit
 // allowlist of Entra object IDs. Never trust a name supplied by the browser.
+function validManualPo(v) {
+    return typeof v==='string' && v.trim().length<=50 && /[A-Za-z0-9]/.test(v) && /^[A-Za-z0-9 ._\/-]+$/.test(v.trim());
+}
+
+async function handlePoHistory(context,req,connectionString){
+    const po=req.query?.po;
+    const respond=(status,body)=>{context.res={status,body:JSON.stringify(body)};};
+    if(typeof po!=='string'||!/^450\d{7}$/.test(po))return respond(400,{error:'History lookup requires a detected 450 PO'});
+    try{
+        const pool=await sql.connect(connectionString);
+        const result=await pool.request().input('po',sql.NVarChar(50),po).query(
+            "SELECT DISTINCT supplier,delivery_site AS site,COALESCE(other_reference,'') AS reference FROM dbo.FreightReceipts WHERE po_number=@po AND current_status<>'Rejected'");
+        const rows=result.recordset;
+        if(!rows.length)return respond(200,{found:false});
+        const fields={}, conflicts=[];
+        for(const k of ['supplier','site','reference']){
+            const values=new Map();
+            for(const row of rows){const v=String(row[k]||'').trim();if(v)values.set(v.toLowerCase(),v);}
+            if(values.size===1)fields[k]=[...values.values()][0];
+            if(values.size>1)conflicts.push(k);
+        }
+        return respond(200,{found:true,fields,conflicts});
+    }catch(error){
+        context.log.error('PO history lookup failed',error);
+        return respond(500,{error:'PO history unavailable'});
+    }
+}
+
 async function handleEdit(context, req, connectionString) {
     const respond = (status, body) => { context.res = {status, body: JSON.stringify(body)}; };
     const actor = requireOperations(context, req);
     if (!actor) return;
-    const b = req.body || {};
+    const b = {...(req.body || {})};
+    if(typeof b.po==='string')b.po=b.po.trim();
     const text = (v, max) => typeof v === 'string' && v.trim().length <= max;
     if (!req.params.grNumber || !text(b.supplier,200) || !b.supplier.trim() || !text(b.site,100) || !b.site.trim() ||
-        !/^450\d{7}$/.test(b.po || '') || !text(b.reference,100) || !text(b.connote,100) || !text(b.notes,10000) ||
+        !validManualPo(b.po) || !text(b.reference,100) || !text(b.connote,100) || !text(b.notes,10000) ||
         !Array.isArray(b.items) || !b.items.length || b.items.length > 100 || !b.updatedAt) {
         return respond(400,{error:'Invalid receipt details'});
     }
@@ -593,11 +625,11 @@ async function handlePost(context, req, connectionString, actor) {
         return;
     }
 
-    const po = String(body.po || '').trim();
-    if (!/^450\d{7}$/.test(po)) {
+    const po = typeof body.po==='string'?body.po.trim():'';
+    if (!validManualPo(po)) {
         context.res = {
             status: 400,
-            body: JSON.stringify({ error: 'PO Number must be exactly 10 digits and start with 450' })
+            body: JSON.stringify({ error: 'PO must contain letters or numbers, maximum 50 characters; spaces, hyphens, periods, underscores and slashes are allowed' })
         };
         return;
     }
@@ -625,7 +657,7 @@ async function handlePost(context, req, connectionString, actor) {
             // Serialise all create requests for a PO, even across Function instances.
             // A separate request lock makes retries safe even if the payload changes.
             if(requestId) await acquireReceiptLock(transaction,'FreightSubmit:'+actor.id.toLowerCase()+':'+requestId.toLowerCase());
-            await acquireReceiptLock(transaction,'FreightPO:'+po);
+            await acquireReceiptLock(transaction,'FreightPO:'+po.toUpperCase());
             const marker=requestId?'[submission:'+actor.id.toLowerCase()+':'+requestId.toLowerCase()+']':'';
             if(marker){
                 const prior=await transaction.request().input('marker',sql.NVarChar,marker).query(
