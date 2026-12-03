@@ -551,8 +551,9 @@
                 </select>
               </div>
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;">
-                <button class="btn btn-primary" id="bulkDispatchBtn" disabled>Dispatch selected (0)</button>
-                <small id="bulkDispatchHint">Select visible Goods Received records. Up to 100 per batch.</small>
+                <select id="bulkTargetStatus" class="status-select" aria-label="Target workflow status"><option value="">Choose status...</option><option>Goods Received</option><option>Location Assigned</option><option>Ready for Dispatch</option><option>Dispatched</option><option>Delivered</option><option>Ready to Invoice</option><option>Rejected</option></select>
+                <button class="btn btn-primary" id="bulkDispatchBtn" disabled>Update selected (0)</button>
+                <small id="bulkDispatchHint">Select visible records and choose a status. Up to 100 per batch.</small>
               </div>
               <div class="table-wrap">
                 <table>
@@ -1476,33 +1477,46 @@
       $("bulkSelectAll").checked=false;
       $("bulkSelectAll").indeterminate=false;
       $("bulkSelectAll").disabled=true;
+      $("bulkTargetStatus").value="";
+      $("bulkTargetStatus").disabled=bulkBusy;
       $("bulkDispatchBtn").disabled=true;
-      $("bulkDispatchBtn").textContent=bulkBusy?"Dispatching...":"Dispatch selected (0)";
+      $("bulkDispatchBtn").textContent=bulkBusy?"Updating...":"Update selected (0)";
     }
-    function bulkChecks(){return [...$("trackingBody").querySelectorAll(".bulkReceiptCheck")].filter(c=>trackingRows.get(c.dataset.id)?.status==="Goods Received");}
+    function bulkChecks(){return [...$("trackingBody").querySelectorAll(".bulkReceiptCheck")].filter(c=>STATUS.includes(trackingRows.get(c.dataset.id)?.status)&&Number.isFinite(Date.parse(trackingRows.get(c.dataset.id)?.updatedAt)));}
     function syncBulkSelection(){
-      const all=bulkChecks(),n=all.filter(c=>c.checked).length;
-      $("bulkSelectAll").disabled=bulkBusy||!all.length;
-      $("bulkSelectAll").checked=all.length>0&&n===all.length;
-      $("bulkSelectAll").indeterminate=n>0&&n<all.length;
-      $("bulkDispatchBtn").disabled=bulkBusy||!n||n>100;
-      $("bulkDispatchBtn").textContent=bulkBusy?"Dispatching...":"Dispatch selected ("+n+")";
-      $("bulkDispatchHint").textContent=n>100?"Select no more than 100 receipts.":"Select visible Goods Received records. Up to 100 per batch.";
-      for(const c of all)c.disabled=bulkBusy;
+      const target=$("bulkTargetStatus").value;
+      const all=bulkChecks(), eligible=all.filter(c=>!target||trackingRows.get(c.dataset.id).status!==target);
+      for(const c of all){const same=!!target&&trackingRows.get(c.dataset.id).status===target;if(same)c.checked=false;c.disabled=bulkBusy||same;}
+      const n=eligible.filter(c=>c.checked).length;
+      $("bulkSelectAll").disabled=bulkBusy||!eligible.length;
+      $("bulkSelectAll").checked=eligible.length>0&&n===eligible.length;
+      $("bulkSelectAll").indeterminate=n>0&&n<eligible.length;
+      $("bulkTargetStatus").disabled=bulkBusy;
+      $("bulkDispatchBtn").disabled=bulkBusy||!n||n>100||!STATUS.includes(target);
+      $("bulkDispatchBtn").textContent=bulkBusy?"Updating...":"Update selected ("+n+")";
+      $("bulkDispatchHint").textContent=n>100?"Select no more than 100 receipts.":"Select visible records and choose a status. Records already at that status are excluded.";
     }
-    $("bulkSelectAll").onchange=()=>{for(const c of bulkChecks())c.checked=$("bulkSelectAll").checked;syncBulkSelection();};
+    $("bulkTargetStatus").onchange=syncBulkSelection;
+    $("bulkSelectAll").onchange=()=>{for(const c of bulkChecks())if(!c.disabled)c.checked=$("bulkSelectAll").checked;syncBulkSelection();};
     $("trackingBody").addEventListener("change",e=>{if(e.target.classList.contains("bulkReceiptCheck"))syncBulkSelection();});
     $("bulkDispatchBtn").onclick=async()=>{
       if(bulkBusy)return;
-      const ids=bulkChecks().filter(c=>c.checked).map(c=>c.dataset.id);
-      if(!ids.length||ids.length>100)return;
-      if(!window.confirm("Dispatch "+ids.length+" selected receipts?\n\n"+ids.join("\n")+"\n\nExisting locations will be retained."))return;
+      const target=$("bulkTargetStatus").value;
+      const receipts=bulkChecks().filter(c=>c.checked&&!c.disabled).map(c=>{const r=trackingRows.get(c.dataset.id);return {grNumber:r.grNumber,expectedStatus:r.status,updatedAt:r.updatedAt};});
+      if(!receipts.length||receipts.length>100||!STATUS.includes(target))return;
+      let note="";
+      if(target==="Rejected"){
+        const reason=window.prompt("Enter a rejection reason for all selected receipts:");
+        if(!reason?.trim()||reason.trim().length>1000){showToast("A rejection reason of 1–1000 characters is required");return;}
+        note=reason.trim();
+      }
+      if(!window.confirm("Update "+receipts.length+" selected receipts to "+target+"?\n\n"+receipts.map(r=>r.grNumber+" ("+r.expectedStatus+" → "+target+")").join("\n")+"\n\nExisting locations will be retained."))return;
       bulkBusy=true;syncBulkSelection();
       try{
-        const res=await apiFetch(API_BASE+"/receipts/bulk-dispatch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({grNumbers:ids})});
+        const res=await apiFetch(API_BASE+"/receipts/bulk-status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({receipts,targetStatus:target,note})});
         const data=await res.json();
-        if(!res.ok)throw Error(data.error||"Dispatch failed");
-        showToast(data.count+" receipts dispatched");
+        if(!res.ok)throw Error(data.error||"Update failed");
+        showToast(data.count+" receipts updated to "+target);
       }catch(err){showToast(err.message+" Refreshing records.");}
       finally{bulkBusy=false;renderAll();}
     };
@@ -1557,7 +1571,7 @@
                 const totalWeight = r.totalWeight || 0;
                 html += `
                     <tr>
-                        <td><input type="checkbox" class="bulkReceiptCheck" aria-label="Select ${esc(r.grNumber)}" data-id="${esc(r.grNumber)}" ${r.status==="Goods Received"?"":"disabled"}></td>
+                        <td><input type="checkbox" class="bulkReceiptCheck" aria-label="Select ${esc(r.grNumber)}" data-id="${esc(r.grNumber)}" ${STATUS.includes(r.status)&&Number.isFinite(Date.parse(r.updatedAt))?"":"disabled"}></td>
                         <td><strong>${esc(r.grNumber)}</strong></td>
                         <td>${esc(r.supplier)}</td>
                         <td>${esc(r.po || '-')}</td>
