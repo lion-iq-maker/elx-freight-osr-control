@@ -1924,13 +1924,8 @@
       doc.setTextColor(...dark);
       doc.text("FREIGHT MANIFEST", marginX, 75);
 
-      const headers = [["ELX GR","Date","Supplier","PO","Delivery Site","Items","Qty","Weight","L","W","H","Location","Status","Received By"]];
-      const rows = currentReportRecords.map(r => {
-        const v = reportRowValues(r);
-        return [
-          v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12],v[13]
-        ];
-      });
+      const headers = [["ELX GR","Date","Supplier","PO","Delivery Site","Items","Qty","Weight","L","W","H","Location","Status","Received By","Other Reference(s)","Connote / Consignment"]];
+      const rows = currentReportRecords.map(reportRowValues);
 
       doc.autoTable({
         head: headers,
@@ -1961,19 +1956,21 @@
         },
         columnStyles: {
           0: { cellWidth: 34 },
-          1: { cellWidth: 20 },
-          2: { cellWidth: 31 },
-          3: { cellWidth: 28 },
-          4: { cellWidth: 31 },
+          1: { cellWidth: 19 },
+          2: { cellWidth: 27 },
+          3: { cellWidth: 23 },
+          4: { cellWidth: 25 },
           5: { cellWidth: 27 },
-          6: { cellWidth: 13, halign: "center" },
-          7: { cellWidth: 18, halign: "right" },
-          8: { cellWidth: 13, halign: "center" },
-          9: { cellWidth: 13, halign: "center" },
-          10:{ cellWidth: 13, halign: "center" },
-          11:{ cellWidth: 28 },
-          12:{ cellWidth: 31 },
-          13:{ cellWidth: 30 }
+          6: { cellWidth: 12, halign: "center" },
+          7: { cellWidth: 17, halign: "right" },
+          8: { cellWidth: 12, halign: "center" },
+          9: { cellWidth: 12, halign: "center" },
+          10: { cellWidth: 12, halign: "center" },
+          11: { cellWidth: 24 },
+          12: { cellWidth: 25 },
+          13: { cellWidth: 25 },
+          14: { cellWidth: 32 },
+          15: { cellWidth: 36 }
         },
         didDrawPage: function() {
           const h = doc.internal.pageSize.getHeight();
