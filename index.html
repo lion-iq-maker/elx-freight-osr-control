@@ -598,7 +598,7 @@
               <select id="reportStatusFilter" class="status-select"></select>
               <button class="btn btn-light" id="reportApplyBtn">Apply</button>
             </div>
-            <div class="table-wrap"><table style="min-width:1500px;"><thead><tr><th>ELX GR</th><th>Date</th><th>Supplier</th><th>PO</th><th>Delivery Site</th><th>Items</th><th>Total Qty</th><th>Total Weight</th><th>L (cm)</th><th>W (cm)</th><th>H (cm)</th><th>Location</th><th>Status</th><th>Received By</th></tr></thead><tbody id="reportsBody"></tbody></table></div>
+            <div class="table-wrap"><table style="min-width:1500px;"><thead><tr><th>ELX GR</th><th>Date</th><th>Supplier</th><th>PO</th><th>Delivery Site</th><th>Items</th><th>Total Qty</th><th>Total Weight</th><th>L (cm)</th><th>W (cm)</th><th>H (cm)</th><th>Location</th><th>Status</th><th>Received By</th><th>Other Reference(s)</th><th>Connote / Consignment</th></tr></thead><tbody id="reportsBody"></tbody></table></div>
           </div>
         </div>
         <div class="view" id="view-settings">
@@ -1706,7 +1706,9 @@
         r.heightSummary || "",
         r.location || "",
         r.status || "",
-        r.receivedBy || ""
+        r.receivedBy || "",
+        r.reference || "",
+        r.connote || ""
       ];
     }
 
@@ -1739,11 +1741,11 @@
 
         $("reportsBody").innerHTML = rows.length
           ? rows.map(r => "<tr>" + reportRowValues(r).map(v => "<td>"+esc(v ?? "")+"</td>").join("") + "</tr>").join("")
-          : '<tr><td colspan="14">No records for the selected filters.</td></tr>';
+          : '<tr><td colspan="16">No records for the selected filters.</td></tr>';
       } catch (err) {
         console.error("Report error:", err);
         currentReportRecords = [];
-        $("reportsBody").innerHTML = '<tr><td colspan="14">Unable to load report data.</td></tr>';
+        $("reportsBody").innerHTML = '<tr><td colspan="16">Unable to load report data.</td></tr>';
       }
     }
 
@@ -1801,7 +1803,7 @@
     function exportReportExcel() {
       if (!currentReportRecords.length) return showToast("No report rows to export");
       try {
-        const headers = ["ELX GR","Date","Supplier","PO","Delivery Site","Items","Total Qty","Total Weight (kg)","Length (cm)","Width (cm)","Height (cm)","Location","Status","Received By"];
+        const headers = ["ELX GR","Date","Supplier","PO","Delivery Site","Items","Total Qty","Total Weight (kg)","Length (cm)","Width (cm)","Height (cm)","Location","Status","Received By","Other Reference(s)","Connote / Consignment"];
         const rows = currentReportRecords.map(reportRowValues);
         const ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
         const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -1822,8 +1824,8 @@
         const line = (values, row, style=0, numeric=false) => '<row r="'+row+'">'+values.map((v,i)=>cell(v,i,row,style,numeric&&(i===6||i===7))).join("")+'</row>';
         const from = $("reportDateFrom").value, to = $("reportDateTo").value;
         const last = rows.length+4;
-        const widths = [27,23,30,18,24,32,14,20,18,18,18,24,25,26];
-        const sheet = declaration+'<worksheet xmlns="'+ns+'"><dimension ref="A1:N'+last+'"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="17"/><cols>'+widths.map((w,i)=>'<col min="'+(i+1)+'" max="'+(i+1)+'" width="'+w+'" customWidth="1"/>').join("")+'</cols><sheetData>'+line(["Energy LogistiX"],1,2)+line(["PERTH DYNO FREIGHT REPORT"],2,2)+line(["Generated "+new Date().toLocaleString("en-AU")+" | "+from+" to "+to],3)+line(headers,4,1)+rows.map((r,i)=>line(r,i+5,0,true)).join("")+'</sheetData><autoFilter ref="A4:N'+last+'"/><mergeCells count="3"><mergeCell ref="A1:N1"/><mergeCell ref="A2:N2"/><mergeCell ref="A3:N3"/></mergeCells></worksheet>';
+        const widths = [27,23,30,18,24,32,14,20,18,18,18,24,25,26,26,26];
+        const sheet = declaration+'<worksheet xmlns="'+ns+'"><dimension ref="A1:P'+last+'"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="17"/><cols>'+widths.map((w,i)=>'<col min="'+(i+1)+'" max="'+(i+1)+'" width="'+w+'" customWidth="1"/>').join("")+'</cols><sheetData>'+line(["Energy LogistiX"],1,2)+line(["PERTH DYNO FREIGHT REPORT"],2,2)+line(["Generated "+new Date().toLocaleString("en-AU")+" | "+from+" to "+to],3)+line(headers,4,1)+rows.map((r,i)=>line(r,i+5,0,true)).join("")+'</sheetData><autoFilter ref="A4:P'+last+'"/><mergeCells count="3"><mergeCell ref="A1:P1"/><mergeCell ref="A2:P2"/><mergeCell ref="A3:P3"/></mergeCells></worksheet>';
         const styles = declaration+'<styleSheet xmlns="'+ns+'"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="16"/><color rgb="FFE31B23"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE31B23"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
         const blob = reportXlsxZip({
           "[Content_Types].xml": declaration+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
