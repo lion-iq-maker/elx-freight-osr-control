@@ -255,6 +255,8 @@ async function handleGet(context, req, connectionString) {
                 r.gr_number AS grNumber,
                 r.supplier,
                 r.po_number AS po,
+                r.other_reference AS reference,
+                r.connote,
                 r.delivery_site AS site,
                 r.current_status AS status,
                 l.name AS location,
@@ -600,32 +602,23 @@ async function handlePost(context, req, connectionString, actor) {
             const auditNote=(marker?marker+' ':'')+(duplicates.length?'Duplicate override; matched '+duplicates.map(d=>d.grNumber).slice(0,3).join(', ')+(duplicates.length>3?' (+'+(duplicates.length-3)+' more)':'')+'; reason: '+reason:'Supplier freight received');
             const grDate = new Date().toISOString().slice(0, 10).replace(/-/g, '');
 
-            // Atomic per-day sequence.
-            // - First GR of the day: seed the row from the max existing suffix (handles any pre-existing data).
-            // - Subsequent GRs: lock the row, bump the counter, return the new value.
-            // - Concurrent requests serialise on the row lock — no duplicates possible.
+            // Serialize allocations across dates, using the existing sequence table.
+            await acquireReceiptLock(transaction,'FreightGR:GlobalSequence');
             const seqResult = await transaction.request()
                 .input('grDate', sql.Char(8), grDate)
                 .query(`
-                    IF NOT EXISTS (
-                        SELECT 1 FROM dbo.GrNumberSequence WITH (UPDLOCK, HOLDLOCK)
-                        WHERE seq_date = @grDate
-                    )
-                    BEGIN
-                        DECLARE @seed INT = ISNULL(
-                            (SELECT MAX(CAST(RIGHT(gr_number, 5) AS INT))
-                             FROM dbo.FreightReceipts
-                             WHERE gr_number LIKE 'ELX-GR-' + @grDate + '-%'),
-                            0
-                        );
-                        INSERT INTO dbo.GrNumberSequence (seq_date, next_seq)
-                        VALUES (@grDate, @seed);
-                    END
-
-                    UPDATE dbo.GrNumberSequence
-                    SET next_seq = next_seq + 1
-                    OUTPUT INSERTED.next_seq AS nextSeq
-                    WHERE seq_date = @grDate;
+                    DECLARE @seed bigint;
+                    SELECT @seed=COALESCE(MAX(value),0) FROM (
+                        SELECT CONVERT(bigint,next_seq) AS value FROM dbo.GrNumberSequence
+                        UNION ALL
+                        SELECT TRY_CONVERT(bigint,SUBSTRING(gr_number,17,8000))
+                        FROM dbo.FreightReceipts WHERE gr_number LIKE 'ELX-GR-________-%'
+                    ) AS seeds;
+                    IF @seed >= 2147483647 THROW 50003,'GR sequence capacity reached',1;
+                    IF NOT EXISTS (SELECT 1 FROM dbo.GrNumberSequence WITH (UPDLOCK,HOLDLOCK) WHERE seq_date=@grDate)
+                        INSERT INTO dbo.GrNumberSequence (seq_date,next_seq) VALUES (@grDate,0);
+                    UPDATE dbo.GrNumberSequence SET next_seq=@seed+1
+                    OUTPUT INSERTED.next_seq AS nextSeq WHERE seq_date=@grDate;
                 `);
 
             const nextSeq = seqResult.recordset[0].nextSeq;
