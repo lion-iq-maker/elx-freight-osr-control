@@ -20,6 +20,10 @@ module.exports = async function (context, req) {
         return handleGet(context, req, connectionString);
     }
 
+    if (req.method === 'POST' && req.params?.grNumber === 'bulk-dispatch' && !req.params.action) {
+        return handleBulkDispatch(context, req, connectionString, actor);
+    }
+
     // --- POST: transition (update status/location) ---
     if (req.method === 'POST' && req.params && req.params.action === 'transition') {
         return handleTransition(context, req, connectionString, actor);
@@ -174,7 +178,7 @@ async function handleGet(context, req, connectionString) {
                     FROM FreightItems fi
                     WHERE fi.receipt_id = r.id
                 ) AS heightSummary
-            FROM FreightReceipts r
+            FROM FreightReceipts r WITH (UPDLOCK,HOLDLOCK)
                     LEFT JOIN Locations l ON r.current_location_id = l.id
                     WHERE r.gr_number = @grNumber
                 `);
@@ -367,6 +371,53 @@ async function handleGet(context, req, connectionString) {
 }
 
 // ========== HANDLE TRANSITION ==========
+function validateBulkDispatch(body) {
+    const ids=body?.grNumbers;
+    if(!Array.isArray(ids)||ids.length<1||ids.length>100||
+       ids.some(id=>typeof id!=='string'||!/^ELX-GR-\d{8}-\d{5,10}$/.test(id))||
+       new Set(ids).size!==ids.length) return null;
+    return [...ids].sort();
+}
+
+async function handleBulkDispatch(context, req, connectionString, actor) {
+    const respond=(status,body)=>{context.res={status,body:JSON.stringify(body)};};
+    const ids=validateBulkDispatch(req.body);
+    if(!ids) return respond(400,{error:'Select 1 to 100 unique valid GR numbers.'});
+    let tx;
+    try {
+        const pool=await sql.connect(connectionString);
+        tx=new sql.Transaction(pool);
+        await tx.begin();
+        const receipts=[];
+        // Consistent ordering and row locks protect competing bulk operations.
+        for(const gr of ids){
+            const result=await tx.request().input('gr',sql.NVarChar,gr).query(
+                'SELECT id,gr_number,current_status,current_location_id FROM dbo.FreightReceipts WITH (UPDLOCK,HOLDLOCK) WHERE gr_number=@gr');
+            const row=result.recordset[0];
+            if(!row||row.current_status!=='Goods Received'){
+                await tx.rollback();tx=null;
+                return respond(409,{error:gr+' is no longer eligible for dispatch. No selected receipts were changed.'});
+            }
+            receipts.push(row);
+        }
+        const staff=await provisionStaff(tx,actor);
+        for(const row of receipts){
+            const update=await tx.request().input('id',sql.BigInt,row.id).query(
+                "UPDATE dbo.FreightReceipts SET current_status='Dispatched',updated_at_utc=SYSUTCDATETIME() WHERE id=@id AND current_status='Goods Received'");
+            if(update.rowsAffected[0]!==1) throw Error('Receipt status changed during bulk dispatch');
+            await tx.request().input('id',sql.BigInt,row.id).input('loc',sql.Int,row.current_location_id)
+                .input('staff',sql.Int,staff.id).input('name',sql.NVarChar,staff.display_name)
+                .query("INSERT INTO dbo.LifecycleEvents (receipt_id,event_type,previous_status,new_status,previous_location_id,new_location_id,performed_by_user_id,performed_by_display_name,performed_at_utc,note) VALUES (@id,'STATUS_CHANGE','Goods Received','Dispatched',@loc,@loc,@staff,@name,SYSUTCDATETIME(),'Bulk dispatch: Goods Received to Dispatched')");
+        }
+        await tx.commit();tx=null;
+        return respond(200,{success:true,count:ids.length,grNumbers:ids});
+    }catch(error){
+        if(tx)try{await tx.rollback();}catch(_){}
+        context.log.error('Bulk dispatch failed',error);
+        return respond(500,{error:'Bulk dispatch failed. Refresh and verify status before retrying.'});
+    }
+}
+
 async function handleTransition(context, req, connectionString, actor) {
     try {
         const grNumber = req.params.grNumber;
