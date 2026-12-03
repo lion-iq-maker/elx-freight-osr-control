@@ -1058,6 +1058,7 @@
       const normalize = line => line.replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g,v=>v.replace(/,/g,""));
       const groups = [];
       let current = null, ambiguous = false, unassigned = false, totalSeen = false;
+      let unresolvedTypes = [];
       let pending = [];
       for (const original of raw.split(/\r?\n/)) {
         const line = normalize(original.trim());
@@ -1066,7 +1067,14 @@
           current = null; totalSeen = true; continue;
         }
         const types = [...line.matchAll(typePattern)];
-        if (types.length > 1) { ambiguous = true; current = null; continue; }
+        if (types.length > 1) {
+          ambiguous = true; current = null;
+          for (const match of types) {
+            const item = inferFreightAttributes(match[0]);
+            if (item.itemType) unresolvedTypes.push({itemType:item.itemType});
+          }
+          continue;
+        }
         if (types.length === 1) {
           if (pending.length) unassigned = true;
           pending = [];
@@ -1083,6 +1091,10 @@
         if (/^1[ \t]+\d{1,3}(?:,\d{3})+(?:\.\d+)?[ \t]*(?:kg|kgs|kilograms?)$/i.test(original.trim())) {
           clean = clean.replace(/^1[ \t]+/,"");
         }
+        // A printed dash denotes an absent measurement, not a new group.
+        if (/^[-–—]+$/.test(clean)) continue;
+        // Remove isolated OCR table bars before checking a measurement.
+        clean = clean.replace(/^[|Il]\s+|\s+[|Il]$/g,"").trim();
         const dim = /^\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?$/i.test(clean);
         const weight = /^\d+(?:\.\d+)?\s*(?:kg|kgs|kilograms?)$/i.test(clean);
         const qty = /^[（(]\s*\d+\s*[)）]$/.test(clean);
@@ -1095,17 +1107,28 @@
       }
       const multi = groups.length > 1 || ambiguous;
       if (!multi) return null;
-      if (ambiguous || unassigned || pending.length) return {rows:[],warning:"Multiple freight items detected, but some measurements cannot be associated reliably. Review and enter each line manually."};
-      const rows = groups.map(group=>inferFreightAttributes(group.join("\n")));
+      // Preserve independently readable fields. If layout is uncertain,
+      // do not trust detached continuation measurements: retain only
+      // attributes that were read on the same line as the item itself.
+      const uncertainLayout = ambiguous || unassigned || pending.length>0;
+      const rows = groups.map(group=>inferFreightAttributes((uncertainLayout ? group.slice(0,1) : group).join("\n")));
       // Detect column-major OCR: repeated detached measurements in a
       // single group cannot reliably be assigned to multiple item rows.
-      const conflicts = groups.some(group => {
+      let conflicts = false;
+      groups.forEach((group,i) => {
         const text=group.join("\n");
         const weights=[...text.matchAll(/(?<![\w.,-])(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilograms?)\b/gi)];
         const dims=[...text.matchAll(/\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?/gi)];
-        return weights.length>1 || dims.length>1;
+        if (weights.length>1 || dims.length>1) {
+          conflicts = true;
+          // Conflicting detached values must not be assigned to this row.
+          rows[i] = inferFreightAttributes(group[0]);
+        }
       });
-      if (conflicts) return {rows:[],warning:"Freight measurements may have been read in column order. Check the original label and enter rows manually."};
+      rows.push(...unresolvedTypes);
+      if (uncertainLayout || conflicts) {
+        return {rows,warning:"Some freight associations are uncertain. Recognised fields are retained; check every row against the label, fill blanks and add any missing items before confirming."};
+      }
       // Keep identifiable rows even if some values are missing.
       const incomplete = rows.some(row=>["qty","weight","length","width","height"].some(k=>row[k]===undefined));
       return {rows,warning:incomplete?"Some freight values could not be associated confidently. Review each row and complete missing values.":""};
