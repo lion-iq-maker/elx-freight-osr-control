@@ -633,8 +633,9 @@
             <div class="field"><label>Other Reference(s)</label><input id="ocrReference" placeholder="Extracted reference"></div>
             <div class="field"><label>Connote / Consignment</label><input id="ocrConnote" placeholder="Extracted connote"></div>
           </div>
-          <div style="margin-top:12px;font-weight:900;font-size:12px;">Freight Item (OCR extraction + human review)</div>
-          <div class="field-grid" style="grid-template-columns: repeat(3, 1fr);">
+          <div style="margin-top:12px;font-weight:900;font-size:12px;">Freight Items (OCR extraction + human review)</div>
+          <div id="ocrMultiReview" style="display:none;overflow-x:auto;margin:8px 0;"><p id="ocrMultiWarning" role="status" style="color:#92400e;font-size:12px;"></p><table class="items-table"><tbody id="ocrMultiBody"></tbody></table><button type="button" class="btn btn-light" id="ocrMultiAdd">+ Add Freight Item</button></div>
+          <div id="ocrSingleReview" class="field-grid" style="grid-template-columns: repeat(3, 1fr);">
             <div class="field"><label>Item Type</label><select id="ocrItemType"><option value="">Select type</option><option>Carton</option><option>Satchel</option><option>Pallet</option><option>Crate</option><option>Basket</option><option>Parcel</option><option>Stillage</option><option>IBC</option><option>Loose Freight</option><option>Other</option></select></div>
             <div class="field"><label>Quantity</label><input id="ocrQty" placeholder="Extracted quantity"></div>
             <div class="field"><label>Weight (kg)</label><input id="ocrWeight" placeholder="Extracted weight"></div>
@@ -1040,6 +1041,32 @@
       return result;
     }
 
+    function inferMultipleFreightRows(rawText) {
+      const raw = String(rawText || "");
+      const typePattern = /\b(?:cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose[ \t]+freight)\b/gi;
+      const lines = raw.split(/\r?\n/);
+      const rows = [];
+      let ambiguous = false;
+      for (const line of lines) {
+        if (/\b(?:sub\s*total|grand\s*total|total)\b/i.test(line)) continue;
+        const types = [...line.matchAll(typePattern)];
+        if (types.length > 1) { ambiguous = true; continue; }
+        if (types.length !== 1) continue;
+        // Strip valid thousands separators only, not decimal commas.
+        const normalized = line.replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, v => v.replace(/,/g,""));
+        const item = inferFreightAttributes(normalized);
+        if (item.itemType) rows.push(item);
+      }
+      const allTypes = [...raw.matchAll(typePattern)];
+      const multi = rows.length > 1 || ambiguous || allTypes.length > 1 && new Set(allTypes.map(m=>m[0].toLowerCase().replace(/s$/,""))).size > 1;
+      if (!multi) return null;
+      // If OCR layout is not row-preserving, show a warning and do not
+      // silently populate a misleading single line from document totals.
+      if (ambiguous || rows.length < 2 || rows.some(row=>row.qty===undefined)) return { rows:[], warning:"Multiple freight items detected, but row associations are uncertain. Enter or review each line manually." };
+      // Incomplete attributes remain empty. Flag them for human review.
+      return { rows, warning:rows.some(row=>["weight","length","width","height"].some(k=>row[k]===undefined)) ? "Some freight attributes could not be associated with a row. Check the label and complete missing values." : "" };
+    }
+
     function mapPerthDynoOcr(extracted, rawText) {
       const mapped = { ...(extracted || {}) };
       const raw = String(rawText || "");
@@ -1068,6 +1095,13 @@
       mapped.reference = reference || "";
       mapped.connote = connote || "";
 
+      const multiple = inferMultipleFreightRows(raw);
+      if (multiple) {
+        for (const key of ['itemType','qty','weight','length','width','height']) delete mapped[key];
+        mapped.freightRows = multiple.rows;
+        mapped.freightWarning = multiple.warning;
+        return mapped;
+      }
       const freight = inferFreightAttributes(raw);
       for (const key of ['itemType','qty','weight','length','width','height']) {
         if (freight[key] !== undefined && (mapped[key] === undefined || mapped[key] === null || mapped[key] === '')) mapped[key] = freight[key];
@@ -1951,6 +1985,23 @@
       $("meterBar").style.width = "0%";
     };
 
+    function renderOcrFreightRows(extracted) {
+      const multi = Array.isArray(extracted.freightRows);
+      $("ocrMultiReview").style.display = multi ? "block" : "none";
+      $("ocrSingleReview").style.display = multi ? "none" : "";
+      $("ocrMultiWarning").textContent = extracted.freightWarning || "";
+      $("ocrMultiBody").innerHTML = "";
+      if (multi) {
+        const rows = extracted.freightRows.length ? extracted.freightRows : [{}];
+        rows.forEach(row => $("ocrMultiBody").appendChild(makeItemRow({type:row.itemType || "",qty:row.qty,weight:row.weight,length:row.length,width:row.width,height:row.height})));
+      }
+    }
+    $("ocrMultiAdd").onclick = () => $("ocrMultiBody").appendChild(makeItemRow());
+    $("ocrMultiBody").addEventListener("click", event => {
+      const button = event.target.closest(".removeItem");
+      if (button) button.closest("tr").remove();
+    });
+
     function showOcrReviewPanel(extracted, rawText) {
       const panel = document.getElementById('ocrReviewPanel');
       const fields = document.getElementById('ocrReviewFields');
@@ -1974,6 +2025,10 @@
             <button class="btn btn-light ocrCopyBtn" data-copy="${esc(v)}" style="padding:2px 8px;font-size:9px;">Copy</button>
           </div>`;
       });
+      if (Array.isArray(extracted.freightRows)) {
+        html += extracted.freightRows.map((row,i)=>'<div style="padding:7px;border:1px solid var(--line);border-radius:8px;"><strong>Freight line '+(i+1)+'</strong><div>'+esc([row.itemType,row.qty===undefined?'Qty missing':'Qty '+row.qty,row.weight===undefined?'Weight missing':row.weight+' kg',[row.length,row.width,row.height].map(v=>v??'—').join('x')].join(' | '))+'</div></div>').join('');
+        if (extracted.freightWarning) html += '<div style="color:#92400e;padding:6px;">'+esc(extracted.freightWarning)+'</div>';
+      }
       if (!html) html = '<div style="color:#64748b;padding:6px;">No fields detected.</div>';
       fields.innerHTML = html;
 
@@ -1990,7 +2045,7 @@
         const txt = Object.keys(labels)
           .filter(k => extracted[k])
           .map(k => `${labels[k]}: ${extracted[k]}`)
-          .join('\n');
+          .join('\n') + (Array.isArray(extracted.freightRows) ? '\n'+extracted.freightRows.map((row,i)=>'Freight line '+(i+1)+': '+[row.itemType,row.qty,row.weight,[row.length,row.width,row.height].map(v=>v??'').join('x')].join(' | ')).join('\n') : '');
         navigator.clipboard.writeText(txt).then(() => showToast('All fields copied'));
       };
 
@@ -2004,6 +2059,8 @@
       }
 
       $("runOcrBtn").disabled = true;
+      $("useOcrBtn").disabled = true;
+      renderOcrFreightRows({});
       $("runOcrBtn").textContent = "Processing...";
       $("ocrBadge").textContent = "Processing";
       $("ocrBadge").className = "badge blue";
@@ -2077,6 +2134,7 @@
         }
 
         $("rawOcr").textContent = data.rawText || "(No raw OCR text returned)";
+        renderOcrFreightRows(extracted);
         showOcrReviewPanel(extracted, data.rawText || "");
 
         lastOcrExtraction = {
@@ -2089,6 +2147,7 @@
         $("ocrBadge").className = "badge green";
         $("ocrProgress").textContent = "Fields extracted by Azure AI — review before using.";
         $("meterBar").style.width = "100%";
+        $("useOcrBtn").disabled = false;
         showToast("OCR complete — review extracted fields");
       } catch (error) {
         console.error("OCR error:", error);
@@ -2149,7 +2208,24 @@
 
       const itemsBody = $("itemsBody");
       itemsBody.innerHTML = "";
-      itemsBody.appendChild(makeItemRow({ type: itemType, qty, weight, length, width, height }));
+      if ($("ocrMultiReview").style.display !== "none") {
+        const numeric = (v,integer=false) => {
+          if (v.trim()==="") return "";
+          const n=Number(v);
+          return Number.isFinite(n) && n>=0 && (!integer || Number.isSafeInteger(n)&&n>0) ? n : "";
+        };
+        for (const row of $("ocrMultiBody").querySelectorAll("tr")) {
+          itemsBody.appendChild(makeItemRow({
+            type:row.querySelector(".itemType").value,
+            qty:numeric(row.querySelector(".itemQty").value,true),
+            weight:numeric(row.querySelector(".itemWeight").value),
+            length:numeric(row.querySelector(".itemLength").value),
+            width:numeric(row.querySelector(".itemWidth").value),
+            height:numeric(row.querySelector(".itemHeight").value)
+          }));
+        }
+        if (!itemsBody.children.length) itemsBody.appendChild(makeItemRow());
+      } else itemsBody.appendChild(makeItemRow({ type: itemType, qty, weight, length, width, height }));
       updateItemSummary();
 
       closeOcr();
@@ -2175,7 +2251,17 @@
         return;
       }
 
-      const items = [...document.querySelectorAll("#itemsBody tr")].map(r => ({
+      const receiptRows = [...document.querySelectorAll("#itemsBody tr")];
+      if (!receiptRows.length || receiptRows.some(r=>{
+        const type=r.querySelector(".itemType").value;
+        const qty=r.querySelector(".itemQty").value;
+        const weight=r.querySelector(".itemWeight").value;
+        return !type || !qty.trim() || !Number.isSafeInteger(Number(qty)) || Number(qty)<=0 || !weight.trim() || !Number.isFinite(Number(weight)) || Number(weight)<0;
+      })) {
+        showToast("Complete item type, positive whole quantity and weight for every freight line");
+        return;
+      }
+      const items = receiptRows.map(r => ({
         type: r.querySelector(".itemType").value,
         qty: Number(r.querySelector(".itemQty").value) || 1,
         weight: Number(r.querySelector(".itemWeight").value) || 0,
