@@ -637,7 +637,7 @@
           <div id="ocrMultiReview" style="display:none;overflow-x:auto;margin:8px 0;"><p id="ocrMultiWarning" role="status" style="color:#92400e;font-size:12px;"></p><table class="items-table"><tbody id="ocrMultiBody"></tbody></table><button type="button" class="btn btn-light" id="ocrMultiAdd">+ Add Freight Item</button></div>
           <div id="ocrSingleReview" class="field-grid" style="grid-template-columns: repeat(3, 1fr);">
             <div class="field"><label>Item Type</label><select id="ocrItemType"><option value="">Select type</option><option>Carton</option><option>Satchel</option><option>Pallet</option><option>Crate</option><option>Basket</option><option>Parcel</option><option>Stillage</option><option>IBC</option><option>Loose Freight</option><option>Other</option></select></div>
-            <div class="field"><label>Quantity</label><input id="ocrQty" placeholder="Extracted quantity"></div>
+            <div class="field"><label>Quantity</label><input id="ocrQty" type="number" min="1" step="1" value="1" placeholder="Extracted quantity"></div>
             <div class="field"><label>Weight (kg)</label><input id="ocrWeight" placeholder="Extracted weight"></div>
             <div class="field"><label>L (cm)</label><input id="ocrLength" placeholder="Extracted length"></div>
             <div class="field"><label>W (cm)</label><input id="ocrWidth" placeholder="Extracted width"></div>
@@ -2014,11 +2014,15 @@
       updateItemSummary();
     }
 
-    function makeItemRow(data = { type: "", qty: "", weight: "", length: "", width: "", height: "" }) {
+    function defaultFreightQty(value) {
+      return value === undefined || value === null || String(value).trim() === "" ? 1 : value;
+    }
+
+    function makeItemRow(data = { type: "", qty: 1, weight: "", length: "", width: "", height: "" }) {
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td><div class="field"><label>Item Type</label><select class="itemType"><option value="">Select type</option>${["Carton","Satchel","Pallet","Crate","Basket","Parcel","Stillage","IBC","Loose Freight","Other"].map(x=>`<option value="${x}"${x===data.type?" selected":""}>${x}</option>`).join("")}</select></div></td>
-        <td><div class="field"><label>Quantity</label><input class="itemQty" type="number" min="1" value="${data.qty ?? ""}" placeholder="Quantity"></div></td>
+        <td><div class="field"><label>Quantity</label><input class="itemQty" type="number" min="1" value="${esc(defaultFreightQty(data.qty))}" placeholder="Quantity"></div></td>
         <td><div class="field"><label>Weight (kg)</label><input class="itemWeight" type="number" min="0" step="0.1" value="${data.weight ?? ""}" placeholder="Weight"></div></td>
         <td><div class="field"><label>L (cm)</label><input class="itemLength" type="number" min="0" step="0.1" value="${data.length ?? ""}" ></div></td>
         <td><div class="field"><label>W (cm)</label><input class="itemWidth" type="number" min="0" step="0.1" value="${data.width ?? ""}" ></div></td>
@@ -2041,7 +2045,7 @@
     }
 
     $("addItemBtn").onclick = () => {
-      $("itemsBody").appendChild(makeItemRow({ type: "", qty: "", weight: "", length: "", width: "", height: "" }));
+      $("itemsBody").appendChild(makeItemRow({ type: "", qty: 1, weight: "", length: "", width: "", height: "" }));
       updateItemSummary();
     };
     $("itemsBody").addEventListener("input", updateItemSummary);
@@ -2300,7 +2304,7 @@
         $("ocrPo").placeholder = extracted.poWarning || "Extracted PO";
         $("ocrConnote").value = extracted.connote || "";
         $("ocrReference").value = extracted.reference || "";
-        $("ocrQty").value = extracted.qty || "";
+        $("ocrQty").value = defaultFreightQty(extracted.qty);
         $("ocrWeight").value = extracted.weight || "";
         $("ocrLength").value = extracted.length || "";
         $("ocrWidth").value = extracted.width || "";
@@ -2358,10 +2362,10 @@
       const widthRaw = $("ocrWidth")?.value.trim() || "";
       const heightRaw = $("ocrHeight")?.value.trim() || "";
 
-      let qty = "";
-      if (qtyRaw !== "") {
-        const parsedQty = parseInt(qtyRaw, 10);
-        if (Number.isFinite(parsedQty) && parsedQty > 0) qty = parsedQty;
+      const qty = qtyRaw === "" ? 1 : Number(qtyRaw);
+      if ($("ocrSingleReview").style.display !== "none" && (!Number.isSafeInteger(qty) || qty < 1)) {
+        showToast("Quantity must be a positive whole number");
+        return;
       }
 
       let weight = "";
