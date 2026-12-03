@@ -1557,9 +1557,12 @@
             });
 
             const records = [...recordMap.values()].sort((a, b) => {
-                const aTime = new Date(a.updatedAt || a.receivedAt || 0).getTime();
-                const bTime = new Date(b.updatedAt || b.receivedAt || 0).getTime();
-                return bTime - aTime;
+                const parse = r => /^ELX-GR-(\d{8})-(\d+)$/.exec(String(r.grNumber || ""));
+                const x = parse(a), y = parse(b);
+                // GR date first, numeric sequence second; status changes cannot reorder receipts.
+                if (x && y) return y[1].localeCompare(x[1]) || Number(y[2]) - Number(x[2]);
+                if (x || y) return x ? -1 : 1;
+                return String(b.grNumber || "").localeCompare(String(a.grNumber || ""), undefined, {numeric:true});
             });
 
             trackingRows = new Map(records.map(r=>[r.grNumber,r]));
