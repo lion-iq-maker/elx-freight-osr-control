@@ -1035,6 +1035,17 @@
           ...[...raw.matchAll(qtyBefore)].filter(m=>canonical(m[2])===found[0]).map(m=>Number(m[1])),
           ...[...raw.matchAll(qtyAfter)].filter(m=>canonical(m[1])===found[0]).map(m=>Number(m[2] ?? m[3]))
         ];
+        // OCR sometimes drops parentheses: "Cartons (8)" becomes
+        // "Cartons 8 1", where the last 1 may be a table separator.
+        // Only accept a bare suffix on its own line, optionally followed
+        // by a separator glyph. Never consume a weight, dimension or PO.
+        if (!candidates.length) {
+          const bare = new RegExp("^\\s*"+typeToken+"[ \\t]+(\\d+)(?:[ \\t]+[1|Il])?[ \\t]*$","gim");
+          for (const m of raw.matchAll(bare)) {
+            const n=Number(m[2]);
+            if (canonical(m[1])===found[0] && n<4500000000) candidates.push(n);
+          }
+        }
         const quantities = unique(candidates.filter(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647));
         if (quantities.length === 1) result.qty = quantities[0];
       }
