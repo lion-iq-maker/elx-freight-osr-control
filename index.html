@@ -1052,6 +1052,43 @@
       return result;
     }
 
+    // Structured table OCR can return each cell on a separate line.
+    // Only use bare numeric weights when the kg column heading is explicit.
+    function inferCellTableFreightRows(rawText) {
+      const lines=String(rawText||"").split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+      const start=lines.findIndex((line,i)=>/^(?:qty|quantity)$/i.test(line)&&/^(?:description|item(?: type)?)$/i.test(lines[i+1]||"")&&/^weight\s*\(kg\)$/i.test(lines[i+2]||"")&&/^(?:dimensions|dims)\b/i.test(lines[i+3]||""));
+      if(start<0)return null;
+      const body=lines.slice(start+4);
+      const stop=body.findIndex(v=>/^(?:sub\s*total|grand\s*total|total)\b/i.test(v));
+      const cells=stop<0?body:body.slice(0,stop);
+      if(!cells.length||cells.length%4!==0)return null;
+      const rows=[], unsupported=[];
+      for(let i=0;i<cells.length;i+=4){
+        const [q,t,w,d]=cells.slice(i,i+4);
+        if(!/^\d+$/.test(q)||!Number.isSafeInteger(Number(q))||Number(q)<=0||Number(q)>2147483647)return null;
+        if(!/^[a-z]+(?:[ \t]+[a-z]+){0,3}$/i.test(t))return null;
+        const type=inferFreightAttributes(t).itemType;
+        const known=type&&/^(?:cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose[ \t]+freight)$/i.test(t);
+        const row={itemType:known?type:"Other",qty:Number(q)};
+        if(!known)unsupported.push(t);
+        if(!/^[-–—]+$/.test(w)){
+          if(!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:\s*kg)?$/i.test(w))return null;
+          row.weight=Number(w.replace(/,/g,"").replace(/\s*kg$/i,""));
+          if(!Number.isFinite(row.weight))return null;
+        }
+        if(!/^[-–—]+$/.test(d)){
+          const attrs=inferFreightAttributes(d);
+          if(!/^\d+(?:\.\d+)?\s*[x×]\s*\d+(?:\.\d+)?\s*[x×]\s*\d+(?:\.\d+)?$/i.test(d)||attrs.length===undefined)return null;
+          Object.assign(row,{length:attrs.length,width:attrs.width,height:attrs.height});
+        }
+        rows.push(row);
+      }
+      const warnings=[];
+      if(unsupported.length)warnings.push("Unlisted freight type(s) "+unsupported.join(", ")+" mapped to Other. Review before confirming.");
+      if(rows.some(row=>row.weight===undefined||row.length===undefined))warnings.push("Some measurements are missing; review the label.");
+      return {rows,warning:warnings.join(" ")};
+    }
+
     function inferMultipleFreightRows(rawText) {
       const raw = String(rawText || "");
       const typePattern = /\b(?:cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose[ \t]+freight)\b/gi;
@@ -1159,16 +1196,14 @@
         "REF(?:ERENCE)?",
         "OTHER\\s+REF(?:ERENCE)?(?:\\(S\\))?"
       ]);
-      const connote = extractOcrTokenValue(raw, [
-        "CONNOTE",
-        "CONSIGNMENT(?:\\s+NUMBER)?",
-        "CONSIGNMENT\\s+NO"
-      ]);
+      // Match a complete heading before reading its value; never capture "No.".
+      const connoteMatch=raw.match(/(?:^|\n)[ \t]*(?:CONNOTE|CONSIGNMENT)(?:[ \t]+(?:NUMBER|NO\.?))?[ \t]*(?:[:#-][ \t]*|[ \t]+|\r?\n[ \t]*)([A-Z0-9][A-Z0-9._\/-]*)/i);
+      const connote=connoteMatch && /\d/.test(connoteMatch[1]) ? connoteMatch[1] : "";
 
       mapped.reference = reference || "";
       mapped.connote = connote || "";
 
-      const multiple = inferMultipleFreightRows(raw);
+      const multiple = inferCellTableFreightRows(raw) || inferMultipleFreightRows(raw);
       if (multiple) {
         for (const key of ['itemType','qty','weight','length','width','height']) delete mapped[key];
         mapped.freightRows = multiple.rows;
