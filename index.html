@@ -1044,27 +1044,54 @@
     function inferMultipleFreightRows(rawText) {
       const raw = String(rawText || "");
       const typePattern = /\b(?:cartons?|satchels?|pallets?|crates?|baskets?|parcels?|stillages?|ibcs?|loose[ \t]+freight)\b/gi;
-      const lines = raw.split(/\r?\n/);
-      const rows = [];
-      let ambiguous = false;
-      for (const line of lines) {
-        if (/\b(?:sub\s*total|grand\s*total|total)\b/i.test(line)) continue;
+      const normalize = line => line.replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g,v=>v.replace(/,/g,""));
+      const groups = [];
+      let current = null, ambiguous = false, unassigned = false, totalSeen = false;
+      let pending = [];
+      for (const original of raw.split(/\r?\n/)) {
+        const line = normalize(original.trim());
+        if (!line) continue;
+        if (/\b(?:sub\s*total|grand\s*total|total)\b/i.test(line)) {
+          current = null; totalSeen = true; continue;
+        }
         const types = [...line.matchAll(typePattern)];
-        if (types.length > 1) { ambiguous = true; continue; }
-        if (types.length !== 1) continue;
-        // Strip valid thousands separators only, not decimal commas.
-        const normalized = line.replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, v => v.replace(/,/g,""));
-        const item = inferFreightAttributes(normalized);
-        if (item.itemType) rows.push(item);
+        if (types.length > 1) { ambiguous = true; current = null; continue; }
+        if (types.length === 1) {
+          if (pending.length) unassigned = true;
+          pending = [];
+          current = [line]; groups.push(current); totalSeen = false;
+          continue;
+        }
+        if (totalSeen) continue;
+        // Only attach a continuation consisting of a measurement or explicit
+        // bracketed quantity. Ignore addresses, references and other text.
+        const clean = line.replace(/^[|Il]+\s*|\s*[|Il]+$/g,"").trim();
+        const dim = /^\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?$/i.test(clean);
+        const weight = /^\d+(?:\.\d+)?\s*(?:kg|kgs|kilograms?)$/i.test(clean);
+        const qty = /^[（(]\s*\d+\s*[)）]$/.test(clean);
+        if (dim || weight || qty) {
+          if (current) current.push(clean);
+          else pending.push(clean);
+        } else {
+          current = null;
+        }
       }
-      const allTypes = [...raw.matchAll(typePattern)];
-      const multi = rows.length > 1 || ambiguous || allTypes.length > 1 && new Set(allTypes.map(m=>m[0].toLowerCase().replace(/s$/,""))).size > 1;
+      const multi = groups.length > 1 || ambiguous;
       if (!multi) return null;
-      // If OCR layout is not row-preserving, show a warning and do not
-      // silently populate a misleading single line from document totals.
-      if (ambiguous || rows.length < 2 || rows.some(row=>row.qty===undefined)) return { rows:[], warning:"Multiple freight items detected, but row associations are uncertain. Enter or review each line manually." };
-      // Incomplete attributes remain empty. Flag them for human review.
-      return { rows, warning:rows.some(row=>["weight","length","width","height"].some(k=>row[k]===undefined)) ? "Some freight attributes could not be associated with a row. Check the label and complete missing values." : "" };
+      if (ambiguous || unassigned || pending.length) return {rows:[],warning:"Multiple freight items detected, but some measurements cannot be associated reliably. Review and enter each line manually."};
+      const rows = groups.map(group=>inferFreightAttributes(group.join("\n")));
+      // Detect column-major OCR: repeated detached measurements in a
+      // single group cannot reliably be assigned to multiple item rows.
+      const conflicts = groups.some(group => {
+        const text=group.join("\n");
+        const weights=[...text.matchAll(/(?<![\w.,-])(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilograms?)\b/gi)];
+        const dims=[...text.matchAll(/\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?\s*[x×]\s*\d+(?:\.\d+)?/gi)];
+        return weights.length>1 || dims.length>1;
+      });
+      if (conflicts) return {rows:[],warning:"Freight measurements may have been read in column order. Check the original label and enter rows manually."};
+      // Keep identifiable rows even if some values are missing.
+      const incomplete = rows.some(row=>["qty","weight","length","width","height"].some(k=>row[k]===undefined));
+      return {rows,warning:incomplete?"Some freight values could not be associated confidently. Review each row and complete missing values.":""};
     }
 
     function mapPerthDynoOcr(extracted, rawText) {
