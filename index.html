@@ -501,7 +501,7 @@
                 <div class="field-grid">
                   <div class="field clear-master-wrap" data-master-key="suppliers" data-master-endpoint="suppliers" data-master-input="supplier"><label>Supplier / Sender <span class="req">*</span></label><input id="supplier" list="supplierOptions" placeholder="Select or type supplier"><button type="button" class="clear-master-btn" data-clear-target="supplier" aria-label="Clear Supplier / Sender">×</button><button type="button" class="master-list-btn" aria-label="Manage Supplier list">▾</button><div class="master-option-menu"></div><datalist id="supplierOptions"></datalist></div>
                   <div class="field clear-master-wrap" data-master-key="sites" data-master-endpoint="delivery-sites" data-master-input="site"><label>Delivery Site <span class="req">*</span></label><input id="site" list="siteOptions" placeholder="Select or type delivery site"><button type="button" class="clear-master-btn" data-clear-target="site" aria-label="Clear Delivery Site">×</button><button type="button" class="master-list-btn" aria-label="Manage Delivery Site list">▾</button><div class="master-option-menu"></div><datalist id="siteOptions"></datalist></div>
-                  <div class="field"><label>PO Number <span class="req">*</span></label><input id="po" placeholder="e.g. 4500871234"></div>
+                  <div class="field"><label>PO Number <span class="req">*</span></label><input id="po" maxlength="50" placeholder="e.g. 4500871234 or ABC-123"></div>
                   <div class="field"><label>Other Reference(s)</label><input id="reference" placeholder="Reference / docket / booking"></div>
                   <div class="field"><label>Connote / Consignment</label><input id="connote" placeholder="e.g. CN-ELX-782291"></div>
                 </div>
@@ -634,7 +634,7 @@
           <div class="field-grid">
             <div class="field"><label>Supplier / Sender</label><input id="ocrSupplier" placeholder="Extracted supplier"></div>
             <div class="field"><label>Delivery Site</label><input id="ocrSite" list="siteOptions" placeholder="Extracted delivery site"></div>
-            <div class="field"><label>PO Number</label><input id="ocrPo" placeholder="Extracted PO"></div>
+            <div class="field"><label>PO Number</label><input id="ocrPo" maxlength="50" placeholder="Extracted PO"></div>
             <div class="field"><label>Other Reference(s)</label><input id="ocrReference" placeholder="Extracted reference"></div>
             <div class="field"><label>Connote / Consignment</label><input id="ocrConnote" placeholder="Extracted connote"></div>
           </div>
@@ -1252,6 +1252,25 @@
       return {rows,warning:incomplete?"Some freight values could not be associated confidently. Review each row and complete missing values.":""};
     }
 
+    function validManualPo(v) {
+      return typeof v==='string' && v.trim().length<=50 && /[A-Za-z0-9]/.test(v) && /^[A-Za-z0-9 ._\/-]+$/.test(v.trim());
+    }
+    function applyPoHistory(extracted, history) {
+      if (!history?.found) return [];
+      const filled=[], conflicts=[...(history.conflicts||[])];
+      for(const k of ["supplier","site","reference"]){
+        const old=history.fields?.[k];
+        if(!old || conflicts.includes(k)) continue;
+        if(extracted[k]){
+          if(String(extracted[k]).trim().toLowerCase()!==String(old).trim().toLowerCase()) conflicts.push(k);
+        } else { extracted[k]=old; filled.push(k); }
+      }
+      extracted.poHistoryWarning=[
+        filled.length?"Previous PO receipt supplied: "+filled.join(", ")+". Verify against the current delivery.":"",
+        conflicts.length?"Conflicting PO history: "+[...new Set(conflicts)].join(", ")+". Review manually.":""
+      ].filter(Boolean).join(" ");
+      return filled;
+    }
     function mapPerthDynoOcr(extracted, rawText) {
       const mapped = { ...(extracted || {}) };
       const raw = String(rawText || "");
@@ -2247,7 +2266,7 @@
         length: 'Length (cm)', width: 'Width (cm)', height: 'Height (cm)'
       };
 
-      let html = extracted.poWarning ? '<div role="alert" style="color:#92400e;padding:6px;">'+esc(extracted.poWarning)+'</div>' : '';
+      let html = [extracted.poWarning,extracted.poHistoryWarning].filter(Boolean).map(w=>'<div role="alert" style="color:#92400e;padding:6px;">'+esc(w)+'</div>').join('');
       Object.keys(labels).forEach(k => {
         const v = extracted[k];
         if (v === undefined || v === null || v === '') return;
@@ -2345,6 +2364,14 @@
 
         console.log("📋 Full OCR response:", data);
         const extracted = mapPerthDynoOcr(data.extracted || {}, data.rawText || "");
+        const historyFields=[];
+        if(extracted.po){
+          try{
+            const historyResponse=await apiFetch(API_BASE+"/receipts/po-history?po="+encodeURIComponent(extracted.po));
+            if(!historyResponse.ok)throw Error("PO history unavailable");
+            historyFields.push(...applyPoHistory(extracted,await historyResponse.json()));
+          }catch(e){extracted.poHistoryWarning="Previous PO lookup unavailable; verify fields manually.";}
+        }
         console.log("📦 Extracted + mapped freight fields:", extracted);
         console.log("🔎 Extraction sources:", data.extractionSource || {});
 
@@ -2373,13 +2400,13 @@
 
         lastOcrExtraction = {
           extracted: extracted,
-          extractionSource: data.extractionSource || {},
+          extractionSource: {...(data.extractionSource || {}),...Object.fromEntries(historyFields.map(k=>[k,"previous receipt for same PO"]))},
           rawText: data.rawText || ''
         };
 
         $("ocrBadge").textContent = "AI Extraction Complete";
         $("ocrBadge").className = "badge green";
-        $("ocrProgress").textContent = extracted.poWarning || "Fields extracted by Azure AI — review before using.";
+        $("ocrProgress").textContent = [extracted.poWarning,extracted.poHistoryWarning].filter(Boolean).join(" ") || "Fields extracted by Azure AI — review before using.";
         $("meterBar").style.width = "100%";
         $("useOcrBtn").disabled = false;
         showToast("OCR complete — review extracted fields");
@@ -2434,11 +2461,11 @@
 
       console.log("📦 Reviewed OCR values:", { supplier, po, site, connote, reference, itemType, qty, weight, length, width, height });
 
-      if (supplier) $("supplier").value = supplier;
+      $("supplier").value = supplier;
       $("po").value = po;
-      if (site) $("site").value = site;
-      if (connote) $("connote").value = connote;
-      if (reference) $("reference").value = reference;
+      $("site").value = site;
+      $("connote").value = connote;
+      $("reference").value = reference;
 
       const itemsBody = $("itemsBody");
       itemsBody.innerHTML = "";
@@ -2479,8 +2506,8 @@
       }
 
       const poValue = $("po").value.trim();
-      if (!/^450\d{7}$/.test(poValue)) {
-        showToast("PO Number must be exactly 10 digits and start with 450");
+      if (!validManualPo(poValue)) {
+        showToast("PO must contain letters or numbers, max 50 characters; spaces, hyphens, periods, underscores and slashes allowed");
         $("po").focus();
         return;
       }
@@ -2725,7 +2752,7 @@
         const btn = $("editGRSave");
         const error = $("editGRError");
         const data = Object.fromEntries(fields.map(([k])=>[k,$("editGR_"+k).value.trim()]));
-        if (!data.supplier || !data.site || !/^450\d{7}$/.test(data.po)) { error.textContent="Supplier, delivery site and a valid 450 PO are required."; return; }
+        if (!data.supplier || !data.site || !validManualPo(data.po)) { error.textContent="Supplier, delivery site and a valid PO (up to 50 characters) are required."; return; }
         const value = (tr,cls) => tr.querySelector(cls).value.trim();
         const number = (tr,cls) => value(tr,cls)===""?null:Number(value(tr,cls));
         data.items = [...$("editGRItems").querySelectorAll("tr")].map(tr=>({id:tr.dataset.itemId ? Number(tr.dataset.itemId) : null,type:value(tr,".itemType"),qty:number(tr,".itemQty"),weight:number(tr,".itemWeight"),length:number(tr,".itemLength"),width:number(tr,".itemWidth"),height:number(tr,".itemHeight")}));
